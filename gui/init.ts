@@ -55,7 +55,7 @@ function ago(when: string | number): string {
 }
 
 export default plugin.defineWindow((ctx) => {
-  const { Server, Dialog, Menu, Layout, Toast, Diff, Workspace, System, Sessions, Tabs, App, Popover } = ctx.services
+  const { Server, Dialog, Menu, Layout, Toast, Diff, Workspace, System, Sessions, Tabs, App, Popover, Store } = ctx.services
   const changed = ctx.CreateSignal()
   const summary = ctx.CreateEditor()
   const details = ctx.CreateEditor()
@@ -82,6 +82,10 @@ export default plugin.defineWindow((ctx) => {
   let listWidth = 300
   let seen = "" // último estado lido, para não redesenhar à toa
   let focused = true
+  /** Tela cheia ou painel ao lado do chat: vale o último que a pessoa escolheu. */
+  const full = Store.Value<boolean>("full", false)
+  let covering = false // tela cheia aberta agora
+  let windowWidth = 1200
 
   // Pull requests
   let pulls: Pull[] = []
@@ -271,7 +275,7 @@ export default plugin.defineWindow((ctx) => {
       if (!busy) void refresh()
     })
   }
-  const visible = () => Layout.PanelState("main") !== "closed"
+  const visible = () => covering || Layout.PanelState("main") !== "closed"
   Diff.Changed.Connect(() => { if (visible()) soon() })
   Workspace.FileChanged.Connect(() => { if (visible()) soon() })
   ctx.FocusChanged.Connect((on) => { focused = on; if (on && visible()) soon() })
@@ -514,7 +518,7 @@ export default plugin.defineWindow((ctx) => {
     if (pick === "browser") System.OpenExternal(p.url)
     if (pick === "copy") System.CopyText(p.url)
     if (pick === "edit") pullForm(true)
-    if (pick === "agent") Layout.NewDraft(dir, agentPrompt(p))
+    if (pick === "agent") { uncover(); Layout.NewDraft(dir, agentPrompt(p)) }
     if (pick === "ready") await onPull("Marcar como pronto", "pull-state", { name: "ready" })
     if (pick === "reopen") await onPull("Reabrir", "pull-state", { name: "reopen" })
     if (pick === "changes") {
@@ -676,7 +680,7 @@ export default plugin.defineWindow((ctx) => {
         ...(mine ? [{ id: "forget", title: "Tirar da lista", icon: "circle-x" as IconName }] : []),
       ],
     })
-    if (pick === "session") Layout.NewDraft(r.path)
+    if (pick === "session") { uncover(); Layout.NewDraft(r.path) }
     if (pick === "copy") System.CopyText(r.path)
     if (pick === "forget") { saved.added = saved.added.filter((a) => a.path !== r.path); store(); redraw() }
   }
@@ -721,7 +725,7 @@ export default plugin.defineWindow((ctx) => {
         { id: "remove", title: "Remover worktree…", icon: "trash", danger: true, enabled: !w.main && w.path !== repo?.root && w.path !== home },
       ],
     })
-    if (pick === "session") Layout.NewDraft(w.path)
+    if (pick === "session") { uncover(); Layout.NewDraft(w.path) }
     if (pick === "copy") System.CopyText(w.path)
     if (pick === "remove") {
       Popover.Close()
@@ -1526,24 +1530,89 @@ export default plugin.defineWindow((ctx) => {
     ])
   }
 
+  const lastSession = () => Sessions.List().filter((s) => !s.parentId).sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))[0]
+  const title = () => (repo?.files.length ? `Review (${repo.files.length})` : "Review")
+
+  function cover() {
+    const here = Sessions.Routed()
+    const s = here ?? lastSession()
+    if (!s) return void Toast.Info("Abra uma sessão para usar o Review")
+    full.Set(true)
+    if (here) Layout.ClosePanel("main")
+    if (s.directory !== home || s.id !== session) open(s.directory, s.id)
+    else soon()
+    Dialog.Open("full")
+    if (covering) return
+    covering = true
+    // Os formulários do plugin ocupam o lugar da tela cheia: ela volta quando eles fecham.
+    task.spawn(async () => {
+      while (covering) {
+        await task.wait(0.1)
+        if (covering && !Dialog.AnyOpen()) Dialog.Open("full")
+      }
+    })
+  }
+  function uncover() {
+    covering = false
+    Popover.Close()
+    if (Dialog.IsOpen("full")) Dialog.Close()
+  }
+  async function sideBySide() {
+    full.Set(false)
+    uncover()
+    if (!Sessions.Routed() || Layout.PanelState("main") !== "visible") await toggle()
+  }
+
   /** O painel vive dentro de uma sessão: fora de uma, volta para a última aberta. */
   async function toggle() {
+    if (covering) return uncover()
+    if (full.Get() && !Layout.Narrow()) return cover()
     if (App.Route().kind === "session") return Layout.TogglePanel("main")
-    const last = Sessions.List().filter((s) => !s.parentId).sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))[0]
+    const last = lastSession()
     if (!last) return void Toast.Info("Abra uma sessão para usar o Review")
     Tabs.Open({ sessionId: last.id })
     await task.wait(0.2)
     Layout.OpenPanel("main", { sessionId: last.id })
   }
 
+  const version = (width: number) => `${drawn(summary, details, filter, comment, answer)}:${width}:${pullDoc?.Version() ?? 0}:${Diff.Mode()}:${doc?.Version() ?? 0}`
+
   ctx.AddPanel({
     id: "main", title: "Review", description: "Commits, branches e histórico", icon: "blood-review:logo", wide: true,
     mobile: { title: "Review", order: 50, kind: "menu", icon: "blood-review:logo" },
-    tabTitle: () => { changed.Version(); return repo?.files.length ? `Review (${repo.files.length})` : "Review" },
+    tabTitle: () => { changed.Version(); return title() },
     onFocus: (props) => { if (props.directory === home && props.sessionId === session) soon(); else open(props.directory, props.sessionId) },
     render: (view, props) => {
       if (props.directory !== home || props.sessionId !== session) task.defer(() => open(props.directory, props.sessionId))
-      return view.Memo("main", `${changed.Version()}:${props.width}:${summary.Version()}:${details.Version()}:${filter.Version()}:${comment.Version()}:${answer.Version()}:${pullDoc?.Version() ?? 0}:${Diff.Mode()}:${doc?.Version() ?? 0}`, () => main(props.width))
+      return view.Memo("main", version(props.width), () => main(props.width))
+    },
+  })
+  ctx.AddDialog({
+    id: "full", title: "Review", size: "fullscreen", onDismiss: () => { covering = false },
+    render: (view) => {
+      const width = windowWidth - 32 // a janela fica a 16 pontos de cada borda
+      return view.Memo("full", version(width), () => ui.col({ w: "full", h: "full", minH: 0 }, [
+        ui.row({ w: "full", h: 40, pl: 16, pr: 8, gap: 4, align: "center" }, [
+          text(title(), { weight: "medium", color: "text-strong", grow: 1 }),
+          ui.button({ text: "Abrir ao lado do chat", icon: "layout-right", size: "small", variant: "ghost", onPress: sideBySide }),
+          ui.iconButton({ icon: "close", label: "Fechar", help: "Fechar", onPress: uncover }),
+        ]),
+        ui.divider({}),
+        ui.col({ w: "full", grow: 1, minH: 0 }, [main(width)]),
+      ]))
+    },
+  })
+  ctx.AddSlot({
+    id: "full", at: "session.panel.end",
+    render: () => Layout.PanelState("main") === "visible" ? ui.iconButton({ key: "review-full", icon: "blood-review:full", label: "Review em tela cheia", help: "Review em tela cheia", onPress: cover }) : null,
+  })
+  // Só mede a janela: a tela cheia não recebe a própria largura.
+  ctx.AddSlot({
+    id: "measure", at: "window.overlay",
+    render: (_view, props) => {
+      const width = (props as { width?: number }).width
+      if (width && width !== windowWidth) { windowWidth = width; if (covering) task.defer(redraw) }
+      return null
     },
   })
 
@@ -1552,9 +1621,12 @@ export default plugin.defineWindow((ctx) => {
     bind: "mod+shift+g", slash: { name: "review" }, run: toggle,
   })
 
+  ctx.AddCommand({ id: "full", title: "Review: abrir em tela cheia", keywords: "git expandir cobrir maximizar", run: cover })
+  ctx.AddCommand({ id: "beside", title: "Review: abrir ao lado do chat", keywords: "git painel dividir", run: sideBySide })
+
   function navButton() {
     changed.Version()
-    const on = App.Route().kind === "session" && Layout.PanelState("main") === "visible"
+    const on = covering || (App.Route().kind === "session" && Layout.PanelState("main") === "visible")
     return ui.iconButton({ key: "review-nav", icon: "blood-review:logo", label: "Review", help: "Review", pressed: on, onPress: toggle })
   }
 

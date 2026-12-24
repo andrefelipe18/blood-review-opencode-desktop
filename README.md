@@ -6,6 +6,7 @@ Projeto independente, sem vínculo com o GitHub ou com o OpenCode.
 
 ## O que faz
 
+- **Tela:** ao lado do chat ou em tela cheia, lembrando a última escolha.
 - **Repositórios:** encontra os projetos da sua pasta de usuário, no WSL e no Windows, e volta ao último aberto. Projetos do Windows usam o Git do Windows.
 - **Alterações:** diff lado a lado, commit de arquivos escolhidos, alterar o último commit, descartar e stash.
 - **Histórico:** desfazer, reverter, cherry-pick, juntar e reordenar commits, também arrastando.
@@ -54,7 +55,7 @@ bun install --frozen-lockfile
 bash scripts/install.sh
 ```
 
-O script compila `bin/blood-review` e copia a tela para `~/.config/opencode/plugins/blood-review`. No WSL, a cópia vai para o perfil do usuário no Windows.
+O script compila `bin/blood-review`. No WSL, também copia a tela para `.config/opencode/plugins/blood-review`, no perfil do usuário do Windows. No Linux e no macOS, o Desktop usa a tela desta pasta: não a copie para `~/.config/opencode/plugins`, porque o id repetido impede o plugin de carregar.
 
 ### 3. Registrar no servidor
 
@@ -101,7 +102,7 @@ O Desktop pode pedir a aprovação de novo.
 
 ### Remover
 
-Tire o caminho da lista `plugins` e apague a pasta do projeto e a pasta `plugins/blood-review` do Desktop.
+Tire o caminho da lista `plugins` e apague a pasta do projeto. No WSL, apague também a pasta `plugins/blood-review` do Windows.
 
 ## Desenvolvimento
 
@@ -111,7 +112,7 @@ Tire o caminho da lista `plugins` e apague a pasta do projeto e a pasta `plugins
 | `src/` | Plugin do servidor, que liga a tela ao motor por RPC |
 | `gui/` | Tela do Desktop |
 
-`bun run types` confere os tipos e `bun run engine` compila o motor. `bash scripts/install.sh --gui` copia só a tela.
+`bun run types` confere os tipos e `bun run engine` compila o motor. No WSL, `bash scripts/install.sh --gui` copia só a tela.
 
 Feito e testado com OpenCode Desktop 2.6.7 e Blood 0.0.22. A API de tela do OpenCode é experimental e pode mudar.
 

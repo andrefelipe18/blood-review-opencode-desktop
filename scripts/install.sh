@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compila o motor e copia a tela para o OpenCode Desktop. No WSL, o Desktop é o do Windows.
+# Compila o motor e, no WSL, copia a tela para o OpenCode Desktop do Windows.
 # O servidor usa esta pasta direto, pela lista `plugins` do opencode.json(c).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,9 +22,15 @@ if grep -qi microsoft /proc/version 2> /dev/null; then
   home="$(wslpath "$(cd /mnt/c && cmd.exe /c 'echo %USERPROFILE%' 2> /dev/null < /dev/null | tr -d '\r')")"
   dest="$home/.config/opencode/plugins/blood-review"
 else
-  dest="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/blood-review"
+  dest=""
 fi
 dest="${REVIEW_GUI_DIR:-$dest}"
+
+# Na mesma máquina, o Desktop usa a tela desta pasta. Uma cópia teria o mesmo id e impediria o plugin de carregar.
+if [ -z "$dest" ]; then
+  echo "Confira se a lista \"plugins\" do opencode.json(c) tem: \"$root\""
+  exit 0
+fi
 mkdir -p "$dest/icons"
 cp "$root/gui/plugin.toml" "$root/gui/init.ts" "$dest/"
 cp "$root"/gui/icons/*.svg "$dest/icons/"
