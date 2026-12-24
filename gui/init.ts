@@ -394,7 +394,8 @@ export default plugin.defineWindow((ctx) => {
     pullsBusy = false
     if (at !== dir || key !== `${dir}:${pullFilter}`) return void loadPulls(true)
     pullsAt = key
-    pulls = r.ok ? r.pulls : []
+    // O GitLab responde fechados e mesclados em listas separadas, de até 100 cada: além disso haveria buracos nas datas.
+    pulls = r.ok ? [...r.pulls].sort((a, b) => b.updated.localeCompare(a.updated)).slice(0, 100) : []
     pullsError = r.ok ? "" : message(r.error)
     if (r.ok && !pullNo && pulls[0]) {
       const own = pulls.find((p) => p.head === repo?.branch) ?? pulls[0]

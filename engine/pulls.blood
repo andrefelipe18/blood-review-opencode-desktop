@@ -152,7 +152,7 @@ priv fn pulls(root: str, which: str) -> Reply needs { std.sys.Process, std.sys.F
     } else {
         let states: Vec<str> = if which == "closed" { ["closed", "merged"] } else { ["opened"] }
         for s in states {
-            let raw = glab(root, ["api", "projects/:fullpath/merge_requests?state=$s&per_page=60&order_by=updated_at"])?
+            let raw = glab(root, ["api", "projects/:fullpath/merge_requests?state=$s&per_page=100&order_by=updated_at"])?
             for n in list_at(raw, "") { r.pulls.push(lab_pull(n)) }
         }
     }
