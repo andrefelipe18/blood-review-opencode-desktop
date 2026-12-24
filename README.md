@@ -6,6 +6,7 @@ Projeto independente, sem vínculo com o GitHub ou com o OpenCode.
 
 ## O que faz
 
+- **Repositórios:** encontra os projetos da sua pasta de usuário, no WSL e no Windows, e volta ao último aberto. Projetos do Windows usam o Git do Windows.
 - **Alterações:** diff lado a lado, commit de arquivos escolhidos, alterar o último commit, descartar e stash.
 - **Histórico:** desfazer, reverter, cherry-pick, juntar e reordenar commits, também arrastando.
 - **Branches:** filtrar, criar, renomear, excluir, trocar e mesclar.

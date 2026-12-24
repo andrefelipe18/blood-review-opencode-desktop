@@ -64,14 +64,14 @@ pub fn provider_of(remote: str) -> str {
     if remote.contains("github") { "github" } else if remote.contains("gitlab") { "gitlab" } else { "" }
 }
 
-priv fn provider(root: str) -> str needs { std.sys.Process } fails { GitError } {
+priv fn provider(root: str) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let p = provider_of(ask(root, ["remote", "get-url", "origin"]))
     if p == "" { fail GitError { message: "O remoto origin não é do GitHub nem do GitLab." } }
     p.clone()
 }
 
 /// Roda `gh` ou `glab` dentro do repositório.
-priv fn hosted(root: str, tool: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } {
+priv fn hosted(root: str, tool: str, args: [str]) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let cmd = std.sys.command("env")
     for a in ["LC_ALL=C.UTF-8", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_PROMPT=1", "GLAB_CHECK_UPDATE=false", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0"] { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, tool)
@@ -91,8 +91,8 @@ priv fn hosted(root: str, tool: str, args: [str]) -> str needs { std.sys.Process
     fail GitError { message: if reason == "" { why } else { "$reason\n$why" } }
 }
 
-priv fn gh(root: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } { hosted(root, "gh", args)?.clone() }
-priv fn glab(root: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } { hosted(root, "glab", args)?.clone() }
+priv fn gh(root: str, args: [str]) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } { hosted(root, "gh", args)?.clone() }
+priv fn glab(root: str, args: [str]) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } { hosted(root, "glab", args)?.clone() }
 priv fn mr(number: u64, rest: str) -> str { "projects/:fullpath/merge_requests/$number$rest" }
 
 priv fn hub_pull(n: str) -> Pull {
@@ -119,7 +119,7 @@ priv fn lab_pull(n: str) -> Pull {
 priv fn hub_note(n: str) -> Note { Note { author: text_at(n, "author.login"), body: text_at(n, "body"), date: text_at(n, "createdAt") } }
 priv fn lab_note(n: str) -> Note { Note { author: text_at(n, "author.username"), body: text_at(n, "body"), date: text_at(n, "created_at") } }
 
-priv fn pulls(root: str, which: str) -> Reply needs { std.sys.Process } fails { GitError } {
+priv fn pulls(root: str, which: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let r = Reply { root: root.clone(), provider: provider(root)? }
     if r.provider == "github" {
         let states: Vec<str> = if which == "closed" { ["CLOSED", "MERGED"] } else { ["OPEN"] }
@@ -144,7 +144,7 @@ priv fn pulls(root: str, which: str) -> Reply needs { std.sys.Process } fails { 
     r
 }
 
-priv fn pull(root: str, number: u64) -> Reply needs { std.sys.Process } fails { GitError } {
+priv fn pull(root: str, number: u64) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let r = Reply { root: root.clone(), provider: provider(root)? }
     if r.provider == "github" {
         let raw = gh(root, ["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-F", "number=$number", "-f", "query=$DETAIL"])?
@@ -222,7 +222,7 @@ priv fn pull(root: str, number: u64) -> Reply needs { std.sys.Process } fails { 
     r
 }
 
-priv fn pull_patch(root: str, number: u64) -> str needs { std.sys.Process } fails { GitError } {
+priv fn pull_patch(root: str, number: u64) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     if provider(root)? == "github" {
         return gh(root, ["api", "repos/{owner}/{repo}/pulls/$number", "-H", "Accept: application/vnd.github.v3.diff"])?.clone()
     }
@@ -264,7 +264,7 @@ pub fn old_line(patch: str, path: str, line: u64) -> u64 fails { GitError } {
     fail GitError { message: "A linha $line de $path não aparece nas alterações deste pull request." }
 }
 
-priv fn comment_line(root: str, q: Request) needs { std.sys.Process } fails { GitError } {
+priv fn comment_line(root: str, q: Request) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     if q.paths.is_empty() { fail GitError { message: "Escolha um arquivo." } }
     let path = q.paths[0].clone()
     let line = std.num.parse_u64(q.b) ?? 0
@@ -297,7 +297,7 @@ priv fn escape(s: str) -> str {
     out
 }
 
-priv fn create(root: str, q: Request) -> Reply needs { std.sys.Process } fails { GitError } {
+priv fn create(root: str, q: Request) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     if q.name.trim() == "" { fail GitError { message: "Escreva um título." } }
     let head = ask(root, ["symbolic-ref", "-q", "--short", "HEAD"])
     if head == "" { fail GitError { message: "Mude para uma branch antes." } }
@@ -315,7 +315,7 @@ priv fn create(root: str, q: Request) -> Reply needs { std.sys.Process } fails {
 }
 
 /// Alterações em um pull request existente.
-priv fn act(root: str, q: Request) needs { std.sys.Process } fails { GitError } {
+priv fn act(root: str, q: Request) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let n = q.count
     let hub = provider(root)? == "github"
     let base = "repos/{owner}/{repo}"
@@ -363,13 +363,22 @@ priv fn act(root: str, q: Request) needs { std.sys.Process } fails { GitError } 
             else { let _ = glab(root, ["api", "-X", "PUT", mr(n, ""), "-f", "title=${q.name}", "-f", "description=${q.body}"])? }
         }
         "pull-checkout" => {
-            if hub { let _ = gh(root, ["pr", "checkout", "$n"])? } else { let _ = glab(root, ["mr", "checkout", "$n"])? }
+            if on_windows(root) {
+                // `gh` e `glab` chamariam o Git do WSL. Só troca se a branch do remoto for mesmo a do pull request, não a de um fork.
+                let head = branch_name(root, q.a)?
+                let _ = git(root, ["fetch", "origin"])?
+                let _ = git(root, ["fetch", "origin", if hub { "refs/pull/$n/head" } else { "refs/merge-requests/$n/head" }])?
+                if ask(root, ["rev-parse", "FETCH_HEAD"]) != ask(root, ["rev-parse", "refs/remotes/origin/$head"]) {
+                    fail GitError { message: "Este pull request vem de um fork. Em projetos do Windows, baixe a branch pelo terminal." }
+                }
+                let _ = git(root, ["switch", head])?
+            } else if hub { let _ = gh(root, ["pr", "checkout", "$n"])? } else { let _ = glab(root, ["mr", "checkout", "$n"])? }
         }
         _ => fail GitError { message: "Operação desconhecida: ${q.op}" }
     }
 }
 
-pub fn handle_pull(root: str, q: Request) -> Reply needs { std.sys.Process } fails { GitError } {
+pub fn handle_pull(root: str, q: Request) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     match q.op {
         "pulls" => pulls(root, q.name)?
         "pull" => pull(root, q.count)?

@@ -6,7 +6,7 @@ import { BloodReview } from "./rpc.ts"
 const ENGINE = fileURLToPath(new URL("../bin/blood-review", import.meta.url))
 // Leituras e chamadas só de rede não esperam a fila da pasta.
 const FREE = new Set([
-  "status", "log", "diff", "commit-files", "commit-diff", "stash-diff", "message", "pulls", "pull-diff",
+  "status", "repos", "log", "diff", "commit-files", "commit-diff", "stash-diff", "message", "pulls", "pull-diff",
   "pull-comment", "pull-reply", "pull-line", "pull-resolve", "pull-approve", "pull-changes", "pull-state", "pull-edit", "pull-merge",
 ])
 

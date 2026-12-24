@@ -40,6 +40,9 @@ pub struct Commit {
 }
 
 @derive(std.Json)
+pub struct Repo { path: str, remote: str, windows: bool }
+
+@derive(std.Json)
 pub struct Worktree { path: str, branch: str, main: bool = false, locked: bool = false }
 
 @derive(std.Json)
@@ -104,6 +107,9 @@ pub struct Reply {
     fetched: u64 = 0
     recent: Vec<str> = []
     worktrees: Vec<Worktree> = []
+    windows: bool = false
+    wsl: bool = false
+    repos: Vec<Repo> = []
     pulls: Vec<Pull> = []
     threads: Vec<Thread> = []
     checks: Vec<Check> = []
@@ -114,19 +120,56 @@ priv const UNIT: str = "\x1f"
 priv const NETWORK_NS: u64 = 280_000_000_000
 priv const MAX_PATCH: u64 = 1_500_000
 
-priv fn command(dir: str, args: [str], editor: str) -> std.sys.Command {
+/// Projeto em um disco do Windows aberto pelo WSL. Lá vale o Git do Windows: usa a configuração de fim
+/// de linha e o login do usuário, e evita a leitura do disco pelo WSL, dezenas de vezes mais lenta.
+pub fn drive_path(p: str) -> bool {
+    p.len() >= 7 && p.starts_with("/mnt/") && p.byte(5) >= 'a' && p.byte(5) <= 'z' && p.byte(6) == '/'
+}
+
+pub fn on_windows(p: str) -> bool needs { std.sys.Fs } {
+    drive_path(p) && (std.sys.Fs.exists("/mnt/c/Windows/System32") ?? false)
+}
+
+/// `/mnt/c/x` vira `C:/x`.
+pub fn to_windows(p: str) -> str {
+    if !drive_path(p) { return p.clone() }
+    let letter = p[5..6].clone()
+    let drive = std.text.ascii_upper_str(letter)
+    "$drive:/${p[7..p.len()]}"
+}
+
+/// `C:/x` vira `/mnt/c/x`; os outros caminhos ficam como estão.
+pub fn from_windows(p: str) -> str {
+    if p.len() < 3 || p.byte(1) != ':' || p.byte(2) != '/' { return p.clone() }
+    let letter = p[0..1].clone()
+    let drive = std.text.ascii_lower_str(letter)
+    "/mnt/$drive/${p[3..p.len()]}"
+}
+
+priv fn command(dir: str, args: [str], editor: str) -> std.sys.Command needs { std.sys.Fs } {
+    let windows = on_windows(dir)
     let cmd = std.sys.command("env")
     for a in ["LC_ALL=C.UTF-8", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_EDITOR=true"] {
         std.sys.arg(mut cmd, a)
     }
     if editor != "" { std.sys.arg(mut cmd, "GIT_SEQUENCE_EDITOR=$editor") }
-    for a in ["git", "--literal-pathspecs", "-c", "core.quotePath=false", "-C"] { std.sys.arg(mut cmd, a) }
-    std.sys.arg(mut cmd, dir)
-    for a in args { std.sys.arg(mut cmd, a) }
+    // O WSL só repassa a um programa do Windows as variáveis listadas aqui.
+    if windows { std.sys.arg(mut cmd, "WSLENV=LC_ALL:GIT_TERMINAL_PROMPT:GIT_OPTIONAL_LOCKS:GIT_EDITOR:GIT_SEQUENCE_EDITOR") }
+    std.sys.arg(mut cmd, if windows { "git.exe" } else { "git" })
+    for a in ["--literal-pathspecs", "-c", "core.quotePath=false", "-C"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, if windows { to_windows(dir) } else { dir.clone() })
+    let list = "--pathspec-from-file="
+    for a in args {
+        if windows && a.starts_with(list) {
+            let file = a[list.len()..a.len()].clone()
+            std.sys.arg(mut cmd, "$list${to_windows(file)}")
+        }
+        else if windows { std.sys.arg(mut cmd, to_windows(a)) }
+        else { std.sys.arg(mut cmd, a) }
+    }
     std.sys.timeout(mut cmd, NETWORK_NS)
     cmd
 }
-
 priv fn exec(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { GitError } {
     std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, .. } => {
@@ -152,18 +195,21 @@ priv fn failure(o: std.sys.Output) -> str {
 }
 
 /// Executa e exige sucesso.
-pub fn git(dir: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } {
+pub fn git(dir: str, args: [str]) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let o = exec(command(dir, args, ""))?
+    if (o.status == std.sys.Exit.Code { code: 127 }) {
+        fail GitError { message: if on_windows(dir) { "Instale o Git no Windows para abrir projetos que ficam lá." } else { "O Git não está instalado." } }
+    }
     if !succeeded(o) { fail GitError { message: failure(o) } }
     o.stdout.clone()
 }
 
 /// Executa e responde vazio se o Git recusar.
-priv fn ask(dir: str, args: [str]) -> str needs { std.sys.Process } {
+priv fn ask(dir: str, args: [str]) -> str needs { std.sys.Process, std.sys.Fs } {
     (git(dir, args) ?? "").trim()
 }
 
-priv fn accepts(dir: str, args: [str]) -> bool needs { std.sys.Process } {
+priv fn accepts(dir: str, args: [str]) -> bool needs { std.sys.Process, std.sys.Fs } {
     let o = exec(command(dir, args, "")) catch { GitError { .. } => return false }
     succeeded(o)
 }
@@ -248,14 +294,17 @@ pub fn public_url(url: str) -> str {
     "${url[0..scheme + 3]}${rest[at..rest.len()]}"
 }
 
-priv fn git_path(root: str, name: str) -> str needs { std.sys.Process } fails { GitError } {
-    git(root, ["rev-parse", "--path-format=absolute", "--git-path", name.clone()])?.trim()
+priv fn git_path(root: str, name: str) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    from_windows(git(root, ["rev-parse", "--path-format=absolute", "--git-path", name.clone()])?.trim())
 }
 
 priv fn operation(root: str) -> str needs { std.sys.Process, std.sys.Fs } {
-    for pair in [("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")] {
-        let p = git_path(root, pair.0) ?? ""
-        if p != "" && (std.sys.Fs.exists(p) ?? false) { return pair.1.clone() }
+    // Uma chamada só: cada processo do Windows custa dezenas de milissegundos.
+    let names = ["merge", "rebase", "rebase", "cherry-pick", "revert"]
+    let i: u64 = 0
+    for p in ask(root, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD", "--git-path", "rebase-merge", "--git-path", "rebase-apply", "--git-path", "CHERRY_PICK_HEAD", "--git-path", "REVERT_HEAD"]).split("\n") {
+        if p != "" && i < 5 && (std.sys.Fs.exists(from_windows(p.trim())) ?? false) { return names[i].clone() }
+        i += 1
     }
     ""
 }
@@ -265,7 +314,8 @@ pub fn parse_worktrees(raw: str) -> Vec<Worktree> {
     let out: Vec<Worktree> = []
     for line in raw.split(NUL) {
         if line.starts_with("worktree ") {
-            out.push(Worktree { path: line[9..line.len()].clone(), branch: "", main: out.is_empty() })
+            let path = line[9..line.len()].clone()
+            out.push(Worktree { path: from_windows(path), branch: "", main: out.is_empty() })
         } else if !out.is_empty() {
             let i = out.len() - 1
             if line.starts_with("branch refs/heads/") { out[i].branch = line[18..line.len()].clone() }
@@ -276,7 +326,7 @@ pub fn parse_worktrees(raw: str) -> Vec<Worktree> {
 }
 
 /// Branches em que se esteve por último, da mais recente para a mais antiga.
-priv fn recent(root: str) -> Vec<str> needs { std.sys.Process } {
+priv fn recent(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
     let out: Vec<str> = []
     for line in ask(root, ["reflog", "-n", "300", "--format=%gs", "HEAD"]).split("\n") {
         if !line.starts_with("checkout: moving from ") { continue }
@@ -287,8 +337,26 @@ priv fn recent(root: str) -> Vec<str> needs { std.sys.Process } {
     }
     out
 }
+/// Repositórios em pastas comuns: a pasta do usuário no Linux ou, com `windows`, as dos usuários do Windows.
+/// O texto é fixo; nada vindo da tela entra no shell.
+priv const SCAN: str = "find \"$$@\" -mindepth 1 '(' -name node_modules -o -name vendor -o -name AppData -o -name scoop -o '(' -name '.*' ! -name .git ')' ')' -prune -o -type d -name .git -prune -exec test -f '{}/config' ';' -printf '%h\\0%p/config\\0' 2>/dev/null | xargs -0 -r -n 2 sh -c 'printf \"%s\\037%s\\n\" \"$$1\" \"$$(sed -n \"s/^[[:space:]]*url = //p\" \"$$2\" | head -n 1)\"' sh"
+
+priv fn repos(windows: bool) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    let r = Reply { wsl: std.sys.Fs.exists("/mnt/c/Windows/System32") ?? false }
+    if windows && !r.wsl { return move r }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, if windows { SCAN.replace("\"$$@\"", "/mnt/c/Users -maxdepth 6") } else { SCAN.replace("\"$$@\"", "\"$$HOME\" -maxdepth 6") })
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let o = exec(cmd)?
+    for line in o.stdout.split("\n") {
+        let f = line.split(UNIT)
+        if f.len() == 2 { r.repos.push(Repo { path: f[0].clone(), remote: public_url(f[1]), windows }) }
+    }
+    r
+}
 priv fn status(root: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
-    let r = Reply { root: root.clone() }
+    let r = Reply { root: root.clone(), windows: on_windows(root) }
     parse_status(git(root, ["status", "--porcelain=v2", "--branch", "-z", "-uall", "--no-renames"])?, mut r)
     r.operation = operation(root)
     r.remote = public_url(ask(root, ["remote", "get-url", "origin"]))
@@ -315,7 +383,7 @@ priv fn status(root: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails {
     r
 }
 
-priv fn log(root: str, count: u64) -> Reply needs { std.sys.Process } fails { GitError } {
+priv fn log(root: str, count: u64) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let r = Reply { root: root.clone() }
     if !accepts(root, ["rev-parse", "--verify", "-q", "HEAD"]) { return r }
     let n = if count == 0 { 100 } else { count }
@@ -339,7 +407,7 @@ priv fn oid(s: str) -> str fails { GitError } {
     s.clone()
 }
 
-priv fn branch_name(root: str, s: str) -> str needs { std.sys.Process } fails { GitError } {
+priv fn branch_name(root: str, s: str) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     if s.starts_with("-") || !accepts(root, ["check-ref-format", "--branch", s.clone()]) {
         fail GitError { message: "Nome de branch inválido: $s" }
     }
@@ -362,7 +430,7 @@ priv fn with_paths(root: str, args: [str], paths: Vec<str>) needs { std.sys.Proc
     let _ = git(root, all)?
 }
 
-priv fn in_head(root: str, path: str) -> bool needs { std.sys.Process } {
+priv fn in_head(root: str, path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     accepts(root, ["cat-file", "-e", "HEAD:$path"])
 }
 
@@ -371,7 +439,7 @@ priv fn capped(move patch: str) -> str {
     "${patch[0..patch.floor_char_boundary(MAX_PATCH)]}\n"
 }
 
-priv fn diff(root: str, path: str) -> str needs { std.sys.Process } fails { GitError } {
+priv fn diff(root: str, path: str) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     if in_head(root, path) {
         return capped(git(root, ["diff", "--no-ext-diff", "--no-color", "--no-renames", "HEAD", "--", path.clone()])?)
     }
@@ -421,7 +489,7 @@ priv fn commit(root: str, q: Request) needs { std.sys.Process, std.sys.Fs } fail
     }
 }
 
-priv fn discard(root: str, paths: Vec<str>) needs { std.sys.Process } fails { GitError } {
+priv fn discard(root: str, paths: Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     for p in paths {
         if in_head(root, p) {
             let _ = git(root, ["restore", "--source=HEAD", "--staged", "--worktree", "--", p.clone()])?
@@ -472,7 +540,7 @@ priv fn rewrite(root: str, q: Request, squash: bool) needs { std.sys.Process, st
     if !ids.contains(source) || !ids.contains(target) { fail GitError { message: "Os commits não estão na mesma linha do histórico." } }
     let todo = git_path(root, "blood-review-todo")?
     save(todo, rebase_todo(ids, source, target, squash, q.flag))?
-    let quoted = todo.replace("'", "'\\''")
+    let quoted = (if on_windows(root) { to_windows(todo) } else { todo.clone() }).replace("'", "'\\''")
     let base = if first { "$oldest^" } else { "--root" }
     let o = exec(command(root, ["-c", "rebase.updateRefs=false", "-c", "rebase.missingCommitsCheck=ignore", "rebase", "-i", "--no-autosquash", "--no-autostash", base], "cp '$quoted'"))?
     if !succeeded(o) {
@@ -498,7 +566,7 @@ priv fn cherry_pick(root: str, q: Request) needs { std.sys.Process, std.sys.Fs }
     }
 }
 
-priv fn stash_ref(root: str, id: str) -> str needs { std.sys.Process } fails { GitError } {
+priv fn stash_ref(root: str, id: str) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let i: u64 = 0
     for line in git(root, ["stash", "list", "--format=%H"])?.trim().split("\n") {
         if line == id { return "stash@{$i}" }
@@ -507,7 +575,7 @@ priv fn stash_ref(root: str, id: str) -> str needs { std.sys.Process } fails { G
     fail GitError { message: "Esse stash não existe mais." }
 }
 
-priv fn push(root: str, force: bool) needs { std.sys.Process } fails { GitError } {
+priv fn push(root: str, force: bool) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let branch = ask(root, ["symbolic-ref", "-q", "--short", "HEAD"])
     if branch == "" { fail GitError { message: "Mude para uma branch antes de enviar." } }
     if !accepts(root, ["rev-parse", "--verify", "-q", "@{upstream}"]) {
@@ -522,16 +590,25 @@ priv fn push(root: str, force: bool) needs { std.sys.Process } fails { GitError 
 /// Executa um pedido.
 pub fn handle(q: Request) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     if !q.dir.starts_with("/") { fail GitError { message: "Pasta inválida." } }
-    if q.op == "init" { let _ = git(q.dir, ["init", "-b", "main"])?; return Reply {} }
+    if q.op == "repos" { return repos(q.flag)? }
+    // Clonar ou criar em outra pasta: quem decide o Git é o destino, que ainda não existe.
+    let base = if on_windows(q.a) { q.a[0..7].clone() } else if q.a != "" { "/" } else { q.dir.clone() }
+    if q.op == "init" {
+        if q.a == "" { let _ = git(q.dir, ["init", "-b", "main"])?; return Reply {} }
+        if !q.a.starts_with("/") { fail GitError { message: "Informe a pasta completa." } }
+        let _ = git(base, ["init", "-b", "main", "--", q.a.clone()])?
+        return Reply { root: q.a.clone() }
+    }
     if q.op == "clone" {
         if q.name.trim() == "" || q.name.starts_with("-") { fail GitError { message: "Endereço inválido." } }
         if !q.a.starts_with("/") { fail GitError { message: "Informe a pasta de destino completa." } }
-        let _ = git(q.dir, ["clone", "--", q.name.trim(), q.a.clone()])?
+        let _ = git(base, ["clone", "--", q.name.trim(), q.a.clone()])?
         return Reply { root: q.a.clone() }
     }
     if !accepts(q.dir, ["rev-parse", "--is-inside-work-tree"]) { return Reply {} }
     let root: str = git(q.dir, ["rev-parse", "--show-toplevel"])?.clone()
     if root.ends_with("\n") { root = root[0..root.len() - 1].clone() }
+    root = from_windows(root)
     if q.op.starts_with("pull-") || q.op == "pulls" || (q.op == "pull" && q.count != 0) { return handle_pull(root, q)? }
     let text = ""
     match q.op {

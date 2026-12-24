@@ -3,6 +3,7 @@ import ui from "@opencode/ui"
 
 type GitFile = { path: string; status: string; conflict: boolean }
 type Branch = { name: string; current: boolean; remote: boolean; when: number }
+type Repo = { path: string; remote: string; windows: boolean }
 type Worktree = { path: string; branch: string; main: boolean; locked: boolean }
 type Note = { author: string; body: string; date: string }
 type Thread = { id: string; path: string; line: number; verdict: string; resolvable: boolean; resolved: boolean; outdated: boolean; notes: Note[] }
@@ -18,7 +19,7 @@ type Reply = {
   ok: boolean; error: string; text: string; root: string; head: string; branch: string
   upstream: string; remote: string; operation: string; ahead: number; behind: number
   files: GitFile[]; branches: Branch[]; stashes: { id: string; title: string }[]; commits: Commit[]
-  provider: string; default_branch: string; fetched: number; recent: string[]; worktrees: Worktree[]
+  provider: string; default_branch: string; fetched: number; recent: string[]; worktrees: Worktree[]; windows: boolean; wsl: boolean; repos: Repo[]
   pulls: Pull[]; threads: Thread[]; checks: { name: string; state: string; url: string }[]
 }
 type Args = { name?: string; body?: string; a?: string; b?: string; paths?: string[]; flag?: boolean; count?: number }
@@ -102,7 +103,7 @@ export default plugin.defineWindow((ctx) => {
   const formLine = ctx.CreateEditor()
   let form = { edit: 0, base: "", draft: false, file: "" }
 
-  let home = "" // pasta da sessão; `dir` pode ser outro worktree dela
+  let home = "" // pasta da sessão; `dir` pode ser outro repositório ou worktree
   const chosenDir = new Map<string, string>()
 
   const redraw = () => changed.Fire()
@@ -116,7 +117,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   async function call(op: string, args: Args = {}, at = dir): Promise<Reply> {
-    const send = () => Server.RpcAsync("blood-review", "git", { op, dir: at, ...args }, { directory: at, timeout: 300 })
+    const send = () => Server.RpcAsync("blood-review", "git", { op, dir: at, ...args }, { directory: home || at, timeout: 300 })
     let res = await send()
     // O servidor pode responder antes de terminar de carregar o plugin; nada foi executado nesse caso.
     for (let i = 0; i < 8 && res.json?.type === "rpc.unavailable"; i++) {
@@ -191,6 +192,15 @@ export default plugin.defineWindow((ctx) => {
     const now = JSON.stringify([st, lg.commits])
     if (now === seen && phase === "ready" && tab !== "changes") return
     seen = now
+    if (!st.root && phase !== "none") {
+      // Pasta sem Git: volta ao último projeto usado. Um que não existe mais sai da memória e tenta o seguinte.
+      forget(dir)
+      const next = saved.recent[0] ?? home
+      if (next !== dir) return load(next)
+      filter.SetText("")
+      void scan()
+    }
+    if (st.root && phase !== "ready") remember(st.worktrees[0]?.path ?? st.root)
     phase = st.root ? "ready" : "none"
     repo = st
     commits = lg.commits ?? []
@@ -225,8 +235,11 @@ export default plugin.defineWindow((ctx) => {
   function open(directory: string, sessionId: string) {
     session = sessionId
     home = directory
-    const target = chosenDir.get(sessionId) ?? directory
-    if (target && target !== dir) load(target)
+    void ready.then(() => {
+      if (session !== sessionId) return
+      const target = chosenDir.get(sessionId) ?? saved.open[directory] ?? directory
+      if (target && target !== dir) load(target)
+    })
   }
 
   function load(directory: string) {
@@ -267,7 +280,7 @@ export default plugin.defineWindow((ctx) => {
   // Commits feitos fora do painel (terminal, agente) não geram aviso do app: confere de tempos em tempos.
   task.spawn(async () => {
     while (true) {
-      await task.wait(5)
+      await task.wait(repo?.windows ? 15 : 5) // o Git do Windows custa mais por chamada
       if (dir && focused && !busy && visible()) await refresh()
     }
   })
@@ -520,6 +533,159 @@ export default plugin.defineWindow((ctx) => {
     return `Resolva os comentários abertos do pull request #${p.number} (branch ${p.head}):\n\n${list.join("\n\n")}`
   }
 
+  // Repositórios ----------------------------------------------------------------------------------
+
+  /** O que fica guardado entre aberturas do app. `open` liga a pasta da sessão ao repositório escolhido nela. */
+  type Saved = { recent: string[]; added: Repo[]; repos: Repo[]; open: Record<string, string> }
+  let saved: Saved = { recent: [], added: [], repos: [], open: {} }
+  let hasWindows = false
+  let where: "all" | "wsl" | "windows" = "all"
+  let scanning = false
+  let scanned = false
+
+  const ready = App.ReadDataFileAsync("repos.json").then((raw) => {
+    if (raw) saved = { ...saved, ...JSON.parse(raw) }
+    hasWindows = saved.repos.some((r) => r.windows)
+  }).catch(() => {})
+
+  const store = () => void App.WriteDataFileAsync("repos.json", JSON.stringify(saved)).catch(() => {})
+
+  /** Procura repositórios nas pastas do usuário. O disco do Windows demora mais e chega depois. */
+  async function scan(force = false) {
+    if (scanning || (scanned && !force)) return
+    scanning = true
+    redraw()
+    let ok = true
+    for (const windows of [false, true]) {
+      const r = await call("repos", { flag: windows })
+      if (!r.ok) { ok = false; Toast.Error("Não foi possível procurar repositórios", message(r.error)); break }
+      hasWindows = r.wsl
+      saved.repos = [...saved.repos.filter((x) => x.windows !== windows), ...r.repos]
+      redraw()
+      if (!r.wsl) break
+    }
+    scanning = false
+    scanned = ok
+    store()
+    redraw()
+  }
+
+  const allRepos = () => {
+    const seenAt = new Set<string>()
+    return [...saved.repos, ...saved.added].filter((r) => !seenAt.has(r.path) && seenAt.add(r.path))
+  }
+
+  const owner = (r: Repo) => /[/:]([^/:]+)\/[^/]+$/.exec(r.remote)?.[1] ?? "Sem remoto"
+
+  function repoRows(): ({ title: string } | Repo)[] {
+    const q = filter.Text().trim().toLowerCase()
+    const list = allRepos().filter((r) => (where === "all" || r.windows === (where === "windows")) && (!q || `${r.path} ${owner(r)}`.toLowerCase().includes(q)))
+    const recent = saved.recent.map((p) => list.find((r) => r.path === p)).filter((r): r is Repo => !!r).slice(0, 3)
+    const groups = new Map<string, Repo[]>()
+    for (const r of list) if (!recent.includes(r)) groups.set(owner(r), [...(groups.get(owner(r)) ?? []), r])
+    const names = [...groups.keys()].sort((a, b) => Number(a === "Sem remoto") - Number(b === "Sem remoto") || a.toLowerCase().localeCompare(b.toLowerCase()))
+    const byName = (a: Repo, b: Repo) => folder(a.path).toLowerCase().localeCompare(folder(b.path).toLowerCase())
+    return [...(recent.length ? [{ title: "Recentes" }, ...recent] : []), ...names.flatMap((n) => [{ title: n }, ...groups.get(n)!.sort(byName)])]
+  }
+
+  function remember(path: string) {
+    if (saved.recent[0] === path) return
+    saved.recent = [path, ...saved.recent.filter((p) => p !== path)].slice(0, 10)
+    store()
+  }
+
+  function forget(path: string) {
+    saved.recent = saved.recent.filter((p) => p !== path)
+    saved.added = saved.added.filter((r) => r.path !== path)
+    saved.repos = saved.repos.filter((r) => r.path !== path)
+    for (const [from, to] of Object.entries(saved.open)) if (to === path) delete saved.open[from]
+    for (const [id, to] of chosenDir) if (to === path) chosenDir.delete(id)
+    store()
+  }
+
+  function useRepo(path: string) {
+    Popover.Close()
+    if (path === home) delete saved.open[home]
+    else saved.open[home] = path
+    store()
+    chosenDir.set(session, path)
+    if (path !== dir) load(path)
+    else redraw()
+  }
+
+  /** Caminho como o servidor enxerga: `C:\x` vira `/mnt/c/x` e `\\wsl.localhost\Distro\home` vira `/home`. */
+  function serverPath(path: string) {
+    const p = path.trim().replace(/\\/g, "/").replace(/(.)\/+$/, "$1")
+    const wsl = /^\/\/wsl(?:\.localhost|\$)\/[^/]+(\/.*)?$/i.exec(p)
+    if (wsl) return wsl[1] ?? "/"
+    const drive = /^([a-z]):\/?(.*)$/i.exec(p)
+    return drive ? `/mnt/${drive[1]!.toLowerCase()}/${drive[2]}` : p
+  }
+
+  async function addRepo() {
+    Popover.Close()
+    const picked = await Workspace.PickDirectoryAsync({ title: "Adicionar repositório" })
+    if (!picked) return
+    const r = await call("status", {}, serverPath(picked))
+    if (!r.ok || !r.root) return void Toast.Error("Não foi possível adicionar", r.ok ? "Esta pasta não é um repositório Git." : message(r.error))
+    saved.added = [...saved.added.filter((x) => x.path !== r.root), { path: r.root, remote: r.remote, windows: r.windows }]
+    useRepo(r.root)
+  }
+
+  const beside = () => (repo?.root || home).replace(/\/[^/]+\/?$/, "") || home
+
+  async function createRepo() {
+    Popover.Close()
+    const to = await Dialog.PromptAsync({
+      title: "Novo repositório", body: "A pasta é criada se não existir. No Windows, use um caminho como C:\\projetos\\nome.",
+      initial: `${phase === "none" ? home : beside()}/`, confirmLabel: "Criar", cancelLabel: "Cancelar",
+    })
+    if (to?.trim()) await made("Criar repositório", "init", { a: serverPath(to) })
+  }
+
+  async function made(label: string, op: string, args: Args) {
+    if (!(await act(label, op, args, "Repositório pronto"))) return
+    scanned = false
+    const path = args.a!
+    saved.added = [...saved.added.filter((x) => x.path !== path), { path, remote: args.name ?? "", windows: hasWindows && path.startsWith("/mnt/") }]
+    useRepo(path)
+  }
+
+  async function addMenu() {
+    const pick = await Menu.OpenAsync({
+      anchorKey: "r-add", label: "Adicionar",
+      items: [
+        { id: "clone", title: "Clonar…", icon: "download" },
+        { id: "create", title: "Criar novo…", icon: "plus" },
+        { id: "add", title: "Escolher pasta existente…", icon: "folder" },
+      ],
+    })
+    if (pick === "clone") await clone()
+    if (pick === "create") await createRepo()
+    if (pick === "add") await addRepo()
+  }
+
+  async function repoMenu(r: Repo, x: number, y: number) {
+    const mine = saved.added.some((a) => a.path === r.path)
+    const pick = await Menu.OpenAsync({
+      x, y, label: r.path,
+      items: [
+        { id: "session", title: "Nova sessão nesta pasta", icon: "new-session" },
+        { id: "copy", title: "Copiar caminho", icon: "copy" },
+        ...(mine ? [{ id: "forget", title: "Tirar da lista", icon: "circle-x" as IconName }] : []),
+      ],
+    })
+    if (pick === "session") Layout.NewDraft(r.path)
+    if (pick === "copy") System.CopyText(r.path)
+    if (pick === "forget") { saved.added = saved.added.filter((a) => a.path !== r.path); store(); redraw() }
+  }
+
+  function openRepos() {
+    if (Popover.IsOpen("repos")) return Popover.Close()
+    filter.SetText("")
+    void scan()
+    Popover.Open({ id: "repos", anchorKey: "repo" })
+  }
   // Worktrees -------------------------------------------------------------------------------------
 
   function useWorktree(path: string) {
@@ -542,7 +708,7 @@ export default plugin.defineWindow((ctx) => {
     })
     if (!to?.trim()) return
     const exists = locals().some((b) => b.name === name.trim())
-    if (await act("Criar worktree", "worktree-add", { a: to.trim(), name: name.trim(), flag: !exists }, "Worktree criado")) useWorktree(to.trim())
+    if (await act("Criar worktree", "worktree-add", { a: serverPath(to), name: name.trim(), flag: !exists }, "Worktree criado")) useWorktree(serverPath(to))
   }
 
   async function worktreeMenu(w: Worktree, x: number, y: number) {
@@ -551,7 +717,7 @@ export default plugin.defineWindow((ctx) => {
       items: [
         { id: "session", title: "Nova sessão nesta pasta", icon: "new-session" },
         { id: "copy", title: "Copiar caminho", icon: "copy" },
-        { id: "remove", title: "Remover worktree…", icon: "trash", danger: true, enabled: !w.main && w.path !== dir && w.path !== home },
+        { id: "remove", title: "Remover worktree…", icon: "trash", danger: true, enabled: !w.main && w.path !== repo?.root && w.path !== home },
       ],
     })
     if (pick === "session") Layout.NewDraft(w.path)
@@ -664,12 +830,14 @@ export default plugin.defineWindow((ctx) => {
     const pick = await Menu.OpenAsync({
       anchorKey: "more", label: "Mais ações",
       items: [
+        { id: "worktree", title: "Novo worktree…", icon: "folder", enabled: !!repo?.head },
         { id: "fetch", title: "Buscar do remoto", icon: "refresh", enabled: !!repo?.remote },
         { id: "stash", title: "Guardar marcados no stash…", icon: "archive", enabled: !!repo?.head && marked.length > 0 },
         { id: "stashes", title: "Ver stashes…", icon: "archive", detail: String(repo?.stashes.length ?? 0), enabled: !!repo?.stashes.length },
         { id: "discard", title: "Descartar marcados…", icon: "trash", danger: true, enabled: marked.length > 0 },
       ],
     })
+    if (pick === "worktree") await newWorktree()
     if (pick === "fetch") await act("Buscar", "fetch")
     if (pick === "stash") await stash()
     if (pick === "stashes") await stashes()
@@ -770,12 +938,13 @@ export default plugin.defineWindow((ctx) => {
   }
 
   async function clone() {
+    Popover.Close()
     const url = await Dialog.PromptAsync({ title: "Clonar repositório", placeholder: "https://github.com/usuario/projeto.git", confirmLabel: "Continuar", cancelLabel: "Cancelar" })
     if (!url?.trim()) return
     const name = url.trim().replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop() || "projeto"
-    const to = await Dialog.PromptAsync({ title: "Pasta de destino", initial: `${dir.replace(/\/+$/, "")}/${name}`, confirmLabel: "Clonar", cancelLabel: "Cancelar" })
+    const to = await Dialog.PromptAsync({ title: "Pasta de destino", body: "No Windows, use um caminho como C:\\projetos\\nome.", initial: `${phase === "none" ? home : beside()}/${name}`, confirmLabel: "Clonar", cancelLabel: "Cancelar" })
     if (!to?.trim()) return
-    if (await act("Clonar", "clone", { name: url.trim(), a: to.trim() }, "Repositório clonado")) Layout.NewDraft(to.trim())
+    await made("Clonar", "clone", { name: url.trim(), a: serverPath(to) })
   }
 
   // Tela ------------------------------------------------------------------------------------------
@@ -1101,7 +1270,7 @@ export default plugin.defineWindow((ctx) => {
           open && p.merge === "conflicting" && text("· tem conflitos", { size: 12, color: "status-danger" }),
         ]),
         ui.row({ w: "full", gap: 8, wrap: true }, [
-          ui.button({ text: here ? "Você está nesta branch" : "Baixar branch", icon: "branch", size: "small", disabled: here || !!busy, onPress: () => onPull("Baixar branch", "pull-checkout", {}, `Agora em ${p.head}`) }),
+          ui.button({ text: here ? "Você está nesta branch" : "Baixar branch", icon: "branch", size: "small", disabled: here || !!busy, onPress: () => onPull("Baixar branch", "pull-checkout", { a: p.head }, `Agora em ${p.head}`) }),
           open && !p.mine && (lab || !p.approved) && ui.button({ text: p.approved ? "Retirar aprovação" : "Aprovar", icon: "check", size: "small", disabled: !!busy, onPress: () => onPull("Aprovar", "pull-approve", { flag: p.approved }) }),
           open && !p.draft && ui.button({ text: "Mesclar…", icon: "branch-out", size: "small", variant: "primary", disabled: !!busy || p.merge === "conflicting", loading: busy === "Mesclar", onPress: () => mergePull(p) }),
         ]),
@@ -1220,8 +1389,72 @@ export default plugin.defineWindow((ctx) => {
     ])),
   })
 
+  const place = (windows: boolean) => (windows ? "Windows" : "WSL")
+  const system = (windows: boolean): IconName => (windows ? "blood-review:windows" : "blood-review:linux")
+
+  /** Logo do serviço em que o repositório está; nada para os outros. */
+  function hostIcon(remote: string) {
+    const host = /^(?:\w+:\/\/)?(?:[^@/]+@)?([^/:]+)/.exec(remote)?.[1] ?? ""
+    if (host.includes("github")) return ui.icon("github", { size: 14, color: "icon-weak", help: "GitHub" })
+    if (host.includes("gitlab")) return ui.icon("blood-review:gitlab", { size: 14, color: "icon-weak", help: "GitLab" })
+    return null
+  }
+
+  /** Lista de repositórios: no seletor do topo e na tela de uma pasta sem Git. */
+  function repoPicker(fill: boolean) {
+    const rows = repoRows()
+    const size = (r: { title: string } | Repo) => ("title" in r ? 30 : 42)
+    return ui.col({ w: "full", gap: 8, ...(fill ? { grow: 1, minH: 0 } : {}) }, [
+      ui.row({ w: "full", gap: 8, align: "center" }, [
+        ui.field({
+          key: "r-filter", editor: filter, grow: 1, minW: 0, icon: "magnifying-glass", label: "Filtrar", placeholder: "Filtrar", clearable: !!filter.Text(),
+          onSubmit: () => { const r = repoRows().find((x): x is Repo => "path" in x); if (r) useRepo(r.path) },
+        }),
+        ui.button({ key: "r-add", text: "Adicionar", icon: "plus", menuTrigger: true, disabled: !!busy, loading: !!busy, onPress: addMenu }),
+      ]),
+      ui.row({ w: "full", gap: 8, align: "center" }, [
+        hasWindows && ui.segmented({
+          value: where, label: "Onde está o projeto",
+          items: [{ id: "all", label: "Todos", icon: "folder" }, { id: "wsl", label: "WSL", icon: system(false) }, { id: "windows", label: "Windows", icon: system(true) }],
+          onChange: (ev) => { where = ev.value === "wsl" || ev.value === "windows" ? ev.value : "all"; redraw() },
+        }),
+        ui.spacer({}),
+        scanning && text("Procurando…", { size: 11, color: "text-weak" }),
+        ui.iconButton({ icon: "refresh", label: "Procurar de novo", disabled: scanning, onPress: () => scan(true) }),
+      ]),
+      rows.length
+        ? ui.virtualList({
+            key: "r-list", w: "full", ...(fill ? { grow: 1, minH: 0 } : { h: Math.min(rows.reduce((n, r) => n + size(r), 0), 460) }),
+            count: rows.length, estimatedRowHeight: 40, version: `${drawn(filter)}`,
+            rowKey: (i) => { const r = rows[i]!; return "title" in r ? `t:${r.title}` : r.path },
+            renderRow: (i) => {
+              const r = rows[i]!
+              if ("title" in r) return ui.row({ w: "full", h: 30, px: 8, align: "center" }, [text(r.title, { size: 12, weight: "semibold", color: "text-strong" })])
+              const on = r.path === repo?.root
+              return ui.frame({
+                direction: "row", w: "full", h: 42, px: 8, gap: 8, align: "center", radius: 4, hover: "surface-hover", selected: on, focusable: true, role: "listitem",
+                label: hasWindows ? `${folder(r.path)}, ${place(r.windows)}` : folder(r.path), help: r.path, onPress: () => useRepo(r.path), onContextMenu: (ev) => repoMenu(r, ev.x ?? 0, ev.y ?? 0),
+              }, [
+                ui.icon(hasWindows ? system(r.windows) : "folder", { size: 16, color: on ? "icon-base" : "icon-weak", help: hasWindows ? place(r.windows) : undefined }),
+                ui.col({ grow: 1, minW: 0 }, [
+                  text(folder(r.path), { color: "text-strong", truncate: true }),
+                  text(shown(r), { size: 11, color: "text-weak", truncate: true }),
+                ]),
+                hostIcon(r.remote),
+              ])
+            },
+          })
+        : ui.col({ w: "full", ...(fill ? { grow: 1 } : { py: 16 }), center: true }, [text(scanning ? "Procurando repositórios…" : "Nenhum repositório encontrado", { color: "text-weak" })]),
+    ])
+  }
+
+  /** Projetos do Windows aparecem com o caminho de lá. */
+  const shown = (r: { path: string; windows: boolean }) =>
+    r.windows ? `${r.path[5]!.toUpperCase()}:\\${r.path.slice(7).replace(/\//g, "\\")}` : r.path.replace(/^\/home\/[^/]+/, "~")
+
+  ctx.AddPopover({ id: "repos", width: 400, render: (view) => view.Memo("repos", drawn(filter), () => ui.col({ ...CARD, w: 400 }, [repoPicker(false)])) })
   /** Botão do topo com rótulo pequeno e valor, como no GitHub Desktop. */
-  function segment(key: string, icon: IconName, label: string, value: string, help: string, onPress: () => unknown, spin = false) {
+  function segment(key: string, icon: IconName, label: string, value: string, help: string, onPress: () => unknown, spin = false, end: UiNode | null = null) {
     return ui.row({
       key, h: 44, px: 12, gap: 10, align: "center", shrink: true, minW: 0, hover: "surface-hover", focusable: true, role: "button", label: `${label}: ${value}`, help,
       disabled: !!busy, onPress: () => { void onPress() },
@@ -1231,15 +1464,20 @@ export default plugin.defineWindow((ctx) => {
         text(label, key === "sync" ? { color: "text-strong", weight: "medium", truncate: true } : { size: 11, color: "text-weak", truncate: true }),
         text(value, key === "sync" ? { size: 11, color: "text-weak", truncate: true } : { color: "text-strong", weight: "medium", truncate: true }),
       ]),
+      end,
     ])
   }
 
-  function header() {
+  function header(width: number) {
     const s = sync()
     const r = repo!
+    // Sem outros worktrees, o botão só aparece se couber; "Novo worktree" também fica em Mais ações.
+    const trees = r.worktrees.length > 1 || width >= WIDE
     return ui.row({ w: "full", align: "center", pr: 8 }, [
-      segment("worktree", "folder", "Worktree", folder(r.root), r.root, () => Popover.Toggle({ id: "worktrees", anchorKey: "worktree" })),
+      segment("repo", hasWindows || r.windows ? system(r.windows) : "folder", "Repositório", folder(r.worktrees[0]?.path ?? r.root), `${shown({ path: r.root, windows: r.windows })}${hasWindows ? ` (${place(r.windows)})` : ""}`, openRepos, false, hostIcon(r.remote)),
       ui.divider({ vertical: true, h: 44 }),
+      trees && segment("worktree", "folder", "Worktree", folder(r.root), r.root, () => Popover.Toggle({ id: "worktrees", anchorKey: "worktree" })),
+      trees && ui.divider({ vertical: true, h: 44 }),
       ui.dropZone({ group: "commit", shrink: true, minW: 0, disabled: !!busy, onDrop: (ev) => { if (ev.data) void cherryPick(ev.data) } }, [
         segment("branch", "branch", "Branch atual", r.branch, "Mudar de branch. Solte um commit aqui para copiá-lo para outra.", () => Popover.IsOpen("branches") ? Popover.Close() : openBranches(false)),
       ]),
@@ -1255,15 +1493,19 @@ export default plugin.defineWindow((ctx) => {
     if (phase === "error") return ui.col({ w: "full", h: "full", center: true, gap: 12, pad: 24 }, [
       text("Não foi possível ler o repositório", { color: "text-strong", weight: "medium" }),
       text(failure, { color: "text-weak", wrap: true, selectable: true, textAlign: "center" }),
-      ui.button({ text: "Tentar de novo", onPress: refresh }),
-    ])
-    if (phase === "none") return ui.col({ w: "full", h: "full", center: true, gap: 12, pad: 24 }, [
-      text("Esta pasta não é um repositório Git", { color: "text-strong", weight: "medium" }),
       ui.row({ gap: 8 }, [
-        ui.button({ text: "Criar repositório aqui", variant: "primary", disabled: !!busy, onPress: () => act("Criar repositório", "init") }),
-        ui.button({ text: "Clonar…", disabled: !!busy, loading: busy === "Clonar", onPress: clone }),
+        ui.button({ text: "Tentar de novo", onPress: refresh }),
+        ui.button({ key: "repo", text: "Escolher outro repositório", onPress: openRepos }),
       ]),
     ])
+    if (phase === "none") return ui.col({ w: "full", h: "full", pad: 16, gap: 12, align: "center" }, [ui.col({ w: "full", maxW: 520, grow: 1, minH: 0, gap: 12 }, [
+      ui.col({ w: "full", gap: 2 }, [
+        text("Escolha um repositório", { size: 15, color: "text-strong", weight: "medium" }),
+        text(`${folder(dir)} não é um repositório Git.`, { color: "text-weak", wrap: true }),
+      ]),
+      repoPicker(true),
+      ui.button({ w: "full", text: "Criar repositório nesta pasta", disabled: !!busy, onPress: () => act("Criar repositório", "init") }),
+    ])])
     const wide = width >= WIDE
     const list = ui.col({ w: "full", h: "full", minH: 0, grow: 1 }, [
       ui.row({ w: "full", px: 12, pt: 8, pb: 4 }, [ui.tabs({
@@ -1274,7 +1516,7 @@ export default plugin.defineWindow((ctx) => {
       tab === "changes" ? changesList() : tab === "history" ? historyList() : pullsList(),
     ])
     return ui.col({ w: "full", h: "full", fill: "bg-base" }, [
-      header(),
+      header(width),
       banner(),
       ui.divider({}),
       wide
@@ -1300,7 +1542,7 @@ export default plugin.defineWindow((ctx) => {
     onFocus: (props) => { if (props.directory === home && props.sessionId === session) soon(); else open(props.directory, props.sessionId) },
     render: (view, props) => {
       if (props.directory !== home || props.sessionId !== session) task.defer(() => open(props.directory, props.sessionId))
-      return view.Memo("main", `${changed.Version()}:${props.width}:${summary.Version()}:${details.Version()}:${comment.Version()}:${answer.Version()}:${pullDoc?.Version() ?? 0}:${Diff.Mode()}:${doc?.Version() ?? 0}`, () => main(props.width))
+      return view.Memo("main", `${changed.Version()}:${props.width}:${summary.Version()}:${details.Version()}:${filter.Version()}:${comment.Version()}:${answer.Version()}:${pullDoc?.Version() ?? 0}:${Diff.Mode()}:${doc?.Version() ?? 0}`, () => main(props.width))
     },
   })
 
@@ -1309,18 +1551,18 @@ export default plugin.defineWindow((ctx) => {
     bind: "mod+shift+g", slash: { name: "review" }, run: toggle,
   })
 
-  ctx.AddSlot({
-    id: "nav", at: "sidebar.section",
-    render: () => {
-      changed.Version()
-      const on = App.Route().kind === "session" && Layout.PanelState("main") === "visible"
-      return ui.row({
-        key: "review-nav", w: "full", h: 31, px: 8, gap: 8, align: "center", radius: 6, hover: "surface-hover", selected: on,
-        focusable: true, role: "button", label: "Review", onPress: toggle,
-      }, [
-        ui.icon("blood-review:logo", { size: 16, color: "icon-weak" }),
-        text("Review", { color: "text-muted", grow: 1, noWrap: true }),
-      ])
-    },
-  })
+  function navButton() {
+    changed.Version()
+    const on = App.Route().kind === "session" && Layout.PanelState("main") === "visible"
+    return ui.iconButton({ key: "review-nav", icon: "blood-review:logo", label: "Review", help: "Review", pressed: on, onPress: toggle })
+  }
+
+  // No Windows os botões do topo ficam na barra de título, e "sidebar.header" vira uma linha à parte.
+  // Lá o ícone é desenhado sobre a barra, depois do menu e do botão de recolher (centros em x = 27 e 65).
+  if (App.Platform === "windows") {
+    ctx.AddSlot({
+      id: "nav", at: "window.overlay",
+      render: () => Layout.Narrow() ? null : ui.row({ pin: { left: 89, top: 4 }, w: 28, h: 28, center: true }, [navButton()]),
+    })
+  } else ctx.AddSlot({ id: "nav", at: "sidebar.header", render: navButton })
 })
