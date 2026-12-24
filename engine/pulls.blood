@@ -70,21 +70,36 @@ priv fn provider(root: str) -> str needs { std.sys.Process, std.sys.Fs } fails {
     p.clone()
 }
 
+/// Avisos sobre variáveis antigas não são o motivo da falha.
+priv fn without_deprecations(why: str) -> str {
+    let out = ""
+    for line in why.split("\n") {
+        if !line.contains("DEPRECATION WARNING") && !line.contains("has been deprecated") { out.push("$line\n") }
+    }
+    out.trim().clone()
+}
+
 /// Roda `gh` ou `glab` dentro do repositório.
 priv fn hosted(root: str, tool: str, args: [str]) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let cmd = std.sys.command("env")
-    for a in ["LC_ALL=C.UTF-8", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_PROMPT=1", "GLAB_CHECK_UPDATE=false", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0"] { std.sys.arg(mut cmd, a) }
+    for a in ["LC_ALL=C.UTF-8", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GLAB_NO_PROMPT=1", "GLAB_CHECK_UPDATE=false", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0"] { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, tool)
     for a in args { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, root)
     std.sys.timeout(mut cmd, NETWORK_NS)
     let o = exec(cmd)?
     if succeeded(o) { return o.stdout.clone() }
-    let why = failure(o)
+    let why = without_deprecations(failure(o))
     let low = lower(why)
     if (o.status == std.sys.Exit.Code { code: 127 }) { fail GitError { message: "INSTALL $tool" } }
     if low.contains("auth login") || low.contains("401") || low.contains("not logged") || low.contains("unauthenticated") || low.contains("no token") {
         fail GitError { message: "LOGIN $tool" }
+    }
+    // Sem login, o GitLab esconde projeto privado atrás de um 404: só `user` diz qual dos dois é.
+    if tool == "glab" && low.contains("404 project not found") {
+        let probe: Vec<str> = ["api", "user"]
+        let _ = hosted(root, tool, probe)?
+        fail GitError { message: "Sua conta do GitLab não tem acesso a este projeto, ou ele não existe mais." }
     }
     // A API explica o motivo no corpo; o programa só repete o código HTTP.
     let reason = text_at(o.stdout, "message")
