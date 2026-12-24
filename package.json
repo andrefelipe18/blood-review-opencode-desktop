@@ -2,6 +2,7 @@
   "name": "blood-review",
   "version": "0.1.0",
   "description": "Git no estilo do GitHub Desktop dentro do OpenCode Desktop, com motor em Blood",
+  "license": "MIT",
   "type": "module",
   "private": true,
   "exports": {

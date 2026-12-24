@@ -114,3 +114,7 @@ Tire o caminho da lista `plugins` e apague a pasta do projeto e a pasta `plugins
 `bun run types` confere os tipos e `bun run engine` compila o motor. `bash scripts/install.sh --gui` copia só a tela.
 
 Feito e testado com OpenCode Desktop 2.6.7 e Blood 0.0.22. A API de tela do OpenCode é experimental e pode mudar.
+
+## Licença
+
+[MIT](LICENSE)
