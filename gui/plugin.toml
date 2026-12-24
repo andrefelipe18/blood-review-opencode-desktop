@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "blood-review"
+name = "Review"
+version = "0.1.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Revise alterações, faça commits e organize branches e histórico"
+capabilities = ["server-rpc"]

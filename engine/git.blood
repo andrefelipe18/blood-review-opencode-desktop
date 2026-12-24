@@ -1,0 +1,601 @@
+/// Motor Git do Blood Review: executa o `git` do sistema e devolve dados prontos para a tela.
+namespace blood_review
+
+pub struct GitError { message: str }
+
+/// Pedido recebido da tela. Cada operação usa só os campos de que precisa.
+@derive(std.Json)
+pub struct Request {
+    op: str
+    dir: str
+    name: str = ""
+    body: str = ""
+    a: str = ""
+    b: str = ""
+    paths: Vec<str> = []
+    flag: bool = false
+    count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct File { path: str, status: str, conflict: bool = false }
+
+@derive(std.Json)
+pub struct Branch { name: str, current: bool, remote: bool, when: u64 }
+
+@derive(std.Json)
+pub struct Stash { id: str, title: str }
+
+@derive(std.Json)
+pub struct Commit {
+    id: str
+    short: str
+    author: str
+    date: str
+    title: str
+    body: str
+    refs: str
+    parents: u64
+    local: bool = false
+}
+
+@derive(std.Json)
+pub struct Worktree { path: str, branch: str, main: bool = false, locked: bool = false }
+
+@derive(std.Json)
+pub struct Note { author: str = "", body: str = "", date: str = "" }
+
+/// Conversa de um pull request. Sem `path`, é um comentário geral; `verdict` é o resultado de uma revisão.
+@derive(std.Json)
+pub struct Thread {
+    id: str = ""
+    path: str = ""
+    line: u64 = 0
+    verdict: str = ""
+    resolvable: bool = false
+    resolved: bool = false
+    outdated: bool = false
+    notes: Vec<Note> = []
+}
+
+@derive(std.Json)
+pub struct Check { name: str, state: str, url: str }
+
+@derive(std.Json)
+pub struct Pull {
+    number: u64 = 0
+    title: str = ""
+    body: str = ""
+    state: str = ""
+    draft: bool = false
+    url: str = ""
+    head: str = ""
+    base: str = ""
+    sha: str = ""
+    author: str = ""
+    mine: bool = false
+    created: str = ""
+    updated: str = ""
+    comments: u64 = 0
+    review: str = ""
+    approved: bool = false
+    checks: str = ""
+    merge: str = ""
+}
+@derive(std.Json)
+pub struct Reply {
+    ok: bool = true
+    error: str = ""
+    text: str = ""
+    root: str = ""
+    head: str = ""
+    branch: str = ""
+    upstream: str = ""
+    remote: str = ""
+    operation: str = ""
+    ahead: u64 = 0
+    behind: u64 = 0
+    files: Vec<File> = []
+    branches: Vec<Branch> = []
+    stashes: Vec<Stash> = []
+    commits: Vec<Commit> = []
+    provider: str = ""
+    default_branch: str = ""
+    fetched: u64 = 0
+    recent: Vec<str> = []
+    worktrees: Vec<Worktree> = []
+    pulls: Vec<Pull> = []
+    threads: Vec<Thread> = []
+    checks: Vec<Check> = []
+}
+
+priv const NUL: str = "\x00"
+priv const UNIT: str = "\x1f"
+priv const NETWORK_NS: u64 = 280_000_000_000
+priv const MAX_PATCH: u64 = 1_500_000
+
+priv fn command(dir: str, args: [str], editor: str) -> std.sys.Command {
+    let cmd = std.sys.command("env")
+    for a in ["LC_ALL=C.UTF-8", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_EDITOR=true"] {
+        std.sys.arg(mut cmd, a)
+    }
+    if editor != "" { std.sys.arg(mut cmd, "GIT_SEQUENCE_EDITOR=$editor") }
+    for a in ["git", "--literal-pathspecs", "-c", "core.quotePath=false", "-C"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, dir)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, NETWORK_NS)
+    cmd
+}
+
+priv fn exec(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { GitError } {
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind is .TimedOut { "O Git demorou demais e foi interrompido." } else { "Não foi possível executar o Git." }
+            fail GitError { message: why }
+        }
+    }
+}
+
+priv fn succeeded(o: std.sys.Output) -> bool { o.status == std.sys.Exit.Code { code: 0 } }
+
+/// Mensagem do Git sem as linhas de dica.
+priv fn failure(o: std.sys.Output) -> str {
+    let raw = if o.stderr.trim() == "" { o.stdout.clone() } else { o.stderr.clone() }
+    let out = ""
+    for line in raw.split("\n") {
+        // O progresso do rebase reescreve a linha com \r: vale só o último trecho.
+        let parts = line.trim().split("\r")
+        let last = parts[parts.len() - 1].clone()
+        if !last.starts_with("hint:") { out.push("$last\n") }
+    }
+    out.trim().clone()
+}
+
+/// Executa e exige sucesso.
+pub fn git(dir: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } {
+    let o = exec(command(dir, args, ""))?
+    if !succeeded(o) { fail GitError { message: failure(o) } }
+    o.stdout.clone()
+}
+
+/// Executa e responde vazio se o Git recusar.
+priv fn ask(dir: str, args: [str]) -> str needs { std.sys.Process } {
+    (git(dir, args) ?? "").trim()
+}
+
+priv fn accepts(dir: str, args: [str]) -> bool needs { std.sys.Process } {
+    let o = exec(command(dir, args, "")) catch { GitError { .. } => return false }
+    succeeded(o)
+}
+
+/// Texto depois do n-ésimo espaço: o caminho em uma linha do porcelain v2 pode ter espaços.
+priv fn after_spaces(s: str, n: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == ' ' {
+            seen += 1
+            if seen == n { return s[i + 1..s.len()].clone() }
+        }
+    }
+    ""
+}
+
+/// Lê `git status --porcelain=v2 --branch -z --no-renames`.
+pub fn parse_status(raw: str, mut r: Reply) {
+    for line in raw.split(NUL) {
+        if line.starts_with("# branch.oid ") {
+            let oid = after_spaces(line, 2).clone()
+            r.head = if oid == "(initial)" { "" } else { oid.clone() }
+        } else if line.starts_with("# branch.head ") {
+            r.branch = after_spaces(line, 2).clone()
+        } else if line.starts_with("# branch.upstream ") {
+            r.upstream = after_spaces(line, 2).clone()
+        } else if line.starts_with("# branch.ab ") {
+            let p = line.split(" ")
+            if p.len() == 4 {
+                r.ahead = std.num.parse_u64(p[2].replace("+", "")) ?? 0
+                r.behind = std.num.parse_u64(p[3].replace("-", "")) ?? 0
+            }
+        } else if line.starts_with("1 ") {
+            let xy = line[2..4]
+            let status = if xy.contains("D") { "deleted" } else if xy.starts_with("A") { "added" } else { "modified" }
+            r.files.push(File { path: after_spaces(line, 8).clone(), status: status })
+        } else if line.starts_with("u ") {
+            r.files.push(File { path: after_spaces(line, 10).clone(), status: "conflict", conflict: true })
+        } else if line.starts_with("? ") {
+            r.files.push(File { path: after_spaces(line, 1).clone(), status: "untracked" })
+        }
+    }
+}
+
+/// Lê o `git log -z` com campos separados por 0x1f.
+pub fn parse_log(raw: str) -> Vec<Commit> {
+    let out: Vec<Commit> = []
+    for row in raw.split(NUL) {
+        let f = row.split(UNIT)
+        if f.len() < 8 { continue }
+        let parents: u64 = if f[4].trim() == "" { 0 } else { f[4].trim().split(" ").len() }
+        out.push(Commit {
+            id: f[0].trim(), short: f[1].clone(), author: f[2].clone(), date: f[3].clone()
+            parents, refs: f[5].clone(), title: f[6].clone(), body: f[7].trim()
+        })
+    }
+    out
+}
+
+/// Pares `status NUL caminho NUL` do `--name-status -z`.
+pub fn parse_names(raw: str) -> Vec<File> {
+    let p = raw.split(NUL)
+    let out: Vec<File> = []
+    let i: u64 = 0
+    while i + 1 < p.len() {
+        let code = p[i].trim()
+        let status = if code.starts_with("A") { "added" } else if code.starts_with("D") { "deleted" } else { "modified" }
+        out.push(File { path: p[i + 1].clone(), status: status })
+        i += 2
+    }
+    out
+}
+
+/// Remove usuário e senha de uma URL remota antes de mostrá-la.
+pub fn public_url(url: str) -> str {
+    let scheme = url.find("://") ?? return url.clone()
+    let rest = url[scheme + 3..url.len()]
+    let slash = rest.find("/") ?? rest.len()
+    let host = rest[0..slash]
+    let at: u64 = 0
+    for i in 0..host.len() { if host.byte(i) == '@' { at = i + 1 } }
+    "${url[0..scheme + 3]}${rest[at..rest.len()]}"
+}
+
+priv fn git_path(root: str, name: str) -> str needs { std.sys.Process } fails { GitError } {
+    git(root, ["rev-parse", "--path-format=absolute", "--git-path", name.clone()])?.trim()
+}
+
+priv fn operation(root: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    for pair in [("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")] {
+        let p = git_path(root, pair.0) ?? ""
+        if p != "" && (std.sys.Fs.exists(p) ?? false) { return pair.1.clone() }
+    }
+    ""
+}
+
+/// Lê `git worktree list --porcelain -z`; o primeiro é o principal.
+pub fn parse_worktrees(raw: str) -> Vec<Worktree> {
+    let out: Vec<Worktree> = []
+    for line in raw.split(NUL) {
+        if line.starts_with("worktree ") {
+            out.push(Worktree { path: line[9..line.len()].clone(), branch: "", main: out.is_empty() })
+        } else if !out.is_empty() {
+            let i = out.len() - 1
+            if line.starts_with("branch refs/heads/") { out[i].branch = line[18..line.len()].clone() }
+            if line.starts_with("locked") { out[i].locked = true }
+        }
+    }
+    out
+}
+
+/// Branches em que se esteve por último, da mais recente para a mais antiga.
+priv fn recent(root: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for line in ask(root, ["reflog", "-n", "300", "--format=%gs", "HEAD"]).split("\n") {
+        if !line.starts_with("checkout: moving from ") { continue }
+        let f = line.split(" ")
+        if f.len() < 6 { continue }
+        for name in [f[5].clone(), f[3].clone()] { if !out.contains(name) { out.push(name.clone()) } }
+        if out.len() > 12 { break }
+    }
+    out
+}
+priv fn status(root: str) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    let r = Reply { root: root.clone() }
+    parse_status(git(root, ["status", "--porcelain=v2", "--branch", "-z", "-uall", "--no-renames"])?, mut r)
+    r.operation = operation(root)
+    r.remote = public_url(ask(root, ["remote", "get-url", "origin"]))
+    r.provider = provider_of(r.remote).clone()
+    r.default_branch = ask(root, ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]).replace("origin/", "")
+    r.recent = recent(root)
+    r.worktrees = parse_worktrees(git(root, ["worktree", "list", "--porcelain", "-z"]) ?? "")
+    let stat = std.sys.command("stat")
+    for a in ["-c", "%Y", git_path(root, "FETCH_HEAD")?] { std.sys.arg(mut stat, a) }
+    let seen = exec(stat)?
+    r.fetched = std.num.parse_u64(seen.stdout.trim()) ?? 0
+    let refs = ask(root, ["for-each-ref", "--sort=-committerdate", "--format=%(refname)%1f%(HEAD)%1f%(committerdate:unix)%1f%(symref)", "refs/heads", "refs/remotes"])
+    for line in refs.split("\n") {
+        let f = line.split(UNIT)
+        if f.len() < 4 || f[3] != "" { continue }
+        let remote = f[0].starts_with("refs/remotes/")
+        let name = f[0].replace(if remote { "refs/remotes/" } else { "refs/heads/" }, "")
+        r.branches.push(Branch { name, remote, current: f[1] == "*", when: std.num.parse_u64(f[2]) ?? 0 })
+    }
+    for line in ask(root, ["stash", "list", "--format=%H%x1f%gs"]).split("\n") {
+        let f = line.split(UNIT)
+        if f.len() == 2 { r.stashes.push(Stash { id: f[0].clone(), title: f[1].clone() }) }
+    }
+    r
+}
+
+priv fn log(root: str, count: u64) -> Reply needs { std.sys.Process } fails { GitError } {
+    let r = Reply { root: root.clone() }
+    if !accepts(root, ["rev-parse", "--verify", "-q", "HEAD"]) { return r }
+    let n = if count == 0 { 100 } else { count }
+    r.commits = parse_log(git(root, ["log", "-z", "--topo-order", "-n", "$n", "--date=format:%d/%m/%Y %H:%M", "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%P%x1f%D%x1f%s%x1f%b"])?)
+    // Sem upstream, vale o que ainda não está em nenhum remoto.
+    let tracked = accepts(root, ["rev-parse", "--verify", "-q", "@{upstream}"])
+    let local = if tracked { ask(root, ["rev-list", "-n", "$n", "@{upstream}..HEAD"]) } else { ask(root, ["rev-list", "-n", "$n", "HEAD", "--not", "--remotes"]) }
+    let ids = Set.new<str>()
+    for id in local.split("\n") { let _ = ids.insert(id.clone()) }
+    for c in mut r.commits { c.local = ids.contains(c.id) }
+    r
+}
+
+/// Só aceita um hash completo, para nada da tela virar opção do Git.
+priv fn oid(s: str) -> str fails { GitError } {
+    if s.len() != 40 && s.len() != 64 { fail GitError { message: "Commit inválido." } }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { fail GitError { message: "Commit inválido." } }
+    }
+    s.clone()
+}
+
+priv fn branch_name(root: str, s: str) -> str needs { std.sys.Process } fails { GitError } {
+    if s.starts_with("-") || !accepts(root, ["check-ref-format", "--branch", s.clone()]) {
+        fail GitError { message: "Nome de branch inválido: $s" }
+    }
+    s.clone()
+}
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { GitError } {
+    std.sys.write_text(path, text) catch { _ => fail GitError { message: "Não foi possível gravar em $path" } }
+}
+
+/// Entrega caminhos por arquivo: a lista pode passar do limite da linha de comando.
+priv fn with_paths(root: str, args: [str], paths: Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    if paths.is_empty() { fail GitError { message: "Selecione ao menos um arquivo." } }
+    let list = git_path(root, "blood-review-paths")?
+    save(list, std.text.join(paths, NUL))?
+    let all: Vec<str> = []
+    for a in args { all.push(a.clone()) }
+    all.push("--pathspec-from-file=$list")
+    all.push("--pathspec-file-nul")
+    let _ = git(root, all)?
+}
+
+priv fn in_head(root: str, path: str) -> bool needs { std.sys.Process } {
+    accepts(root, ["cat-file", "-e", "HEAD:$path"])
+}
+
+priv fn capped(move patch: str) -> str {
+    if patch.len() <= MAX_PATCH { return move patch }
+    "${patch[0..patch.floor_char_boundary(MAX_PATCH)]}\n"
+}
+
+priv fn diff(root: str, path: str) -> str needs { std.sys.Process } fails { GitError } {
+    if in_head(root, path) {
+        return capped(git(root, ["diff", "--no-ext-diff", "--no-color", "--no-renames", "HEAD", "--", path.clone()])?)
+    }
+    // `--no-index` sai com 1 quando há diferença.
+    let o = exec(command(root, ["diff", "--no-ext-diff", "--no-color", "--no-index", "--", "/dev/null", path.clone()], ""))?
+    if !(o.status == std.sys.Exit.Code { code: 1 }) && !succeeded(o) { fail GitError { message: failure(o) } }
+    capped(o.stdout.clone())
+}
+
+/// Marca como resolvidos só os arquivos em conflito; recusa se ainda houver marcadores.
+priv fn settle(root: str) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    let r = Reply {}
+    parse_status(git(root, ["status", "--porcelain=v2", "-z", "--no-renames"])?, mut r)
+    let done: Vec<str> = []
+    for f in r.files {
+        if !f.conflict { continue }
+        if accepts(root, ["grep", "-qE", "^(<<<<<<<|>>>>>>>) ", "--", f.path.clone()]) {
+            fail GitError { message: "Resolva os conflitos em ${f.path} antes de continuar." }
+        }
+        done.push(f.path.clone())
+    }
+    if !done.is_empty() { with_paths(root, ["add", "-A"], done)? }
+}
+
+priv fn commit(root: str, q: Request) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    if q.name.trim() == "" { fail GitError { message: "Escreva um resumo para o commit." } }
+    let op = operation(root)
+    if op != "" && op != "merge" { fail GitError { message: "Conclua a operação em andamento ($op) antes do commit." } }
+    if op == "merge" {
+        settle(root)?
+        if !q.paths.is_empty() { with_paths(root, ["add", "-A"], q.paths)? }
+    } else if !q.paths.is_empty() {
+        let _ = git(root, ["reset", "-q"])?
+        with_paths(root, ["add", "-A"], q.paths)?
+    } else if q.flag {
+        let _ = git(root, ["reset", "-q"])?
+    } else {
+        fail GitError { message: "Selecione ao menos um arquivo." }
+    }
+    let file = git_path(root, "blood-review-message")?
+    let text = if q.body.trim() == "" { "${q.name.trim()}\n" } else { "${q.name.trim()}\n\n${q.body.trim()}\n" }
+    save(file, text)?
+    if q.flag {
+        let _ = git(root, ["commit", "--amend", "--cleanup=whitespace", "-F", file])?
+    } else {
+        let _ = git(root, ["commit", "--cleanup=whitespace", "-F", file])?
+    }
+}
+
+priv fn discard(root: str, paths: Vec<str>) needs { std.sys.Process } fails { GitError } {
+    for p in paths {
+        if in_head(root, p) {
+            let _ = git(root, ["restore", "--source=HEAD", "--staged", "--worktree", "--", p.clone()])?
+        } else {
+            let _ = git(root, ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", p.clone()])?
+            let _ = git(root, ["clean", "-q", "-f", "--", p.clone()])?
+        }
+    }
+}
+
+priv fn require_clean(root: str) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    if operation(root) != "" { fail GitError { message: "Conclua ou aborte a operação em andamento primeiro." } }
+    if git(root, ["status", "--porcelain", "-uno"])?.trim() != "" {
+        fail GitError { message: "Faça commit ou guarde suas alterações no stash antes de mexer no histórico." }
+    }
+}
+
+/// Monta a lista do rebase, do commit mais antigo ao mais novo.
+/// `squash` junta `source` logo após `target`; senão move `source` para depois (mais novo) ou antes dele.
+pub fn rebase_todo(ids: Vec<str>, source: str, target: str, squash: bool, newer: bool) -> str {
+    let out = ""
+    let verb = if squash { "squash" } else { "pick" }
+    for id in ids {
+        if id == source { continue }
+        if id == target && !squash && !newer { out.push("pick $source\n") }
+        out.push("pick $id\n")
+        if id == target && (squash || newer) { out.push("$verb $source\n") }
+    }
+    out
+}
+
+priv fn rewrite(root: str, q: Request, squash: bool) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    require_clean(root)?
+    let source = oid(q.a)?
+    let target = oid(q.b)?
+    if source == target { return }
+    for id in [source.clone(), target.clone()] {
+        if !accepts(root, ["merge-base", "--is-ancestor", id.clone(), "HEAD"]) { fail GitError { message: "O commit não faz parte da branch atual." } }
+    }
+    let oldest = if accepts(root, ["merge-base", "--is-ancestor", source.clone(), target.clone()]) { source.clone() } else { target.clone() }
+    let first = accepts(root, ["rev-parse", "--verify", "-q", "$oldest^"])
+    let range = if first { "$oldest^..HEAD" } else { "HEAD" }
+    if ask(root, ["rev-list", "--merges", "-n", "1", range.clone()]) != "" {
+        fail GitError { message: "Não é possível reorganizar um trecho do histórico que contém merge." }
+    }
+    let ids: Vec<str> = []
+    for id in git(root, ["rev-list", "--reverse", "--topo-order", range])?.trim().split("\n") { ids.push(id.clone()) }
+    if !ids.contains(source) || !ids.contains(target) { fail GitError { message: "Os commits não estão na mesma linha do histórico." } }
+    let todo = git_path(root, "blood-review-todo")?
+    save(todo, rebase_todo(ids, source, target, squash, q.flag))?
+    let quoted = todo.replace("'", "'\\''")
+    let base = if first { "$oldest^" } else { "--root" }
+    let o = exec(command(root, ["-c", "rebase.updateRefs=false", "-c", "rebase.missingCommitsCheck=ignore", "rebase", "-i", "--no-autosquash", "--no-autostash", base], "cp '$quoted'"))?
+    if !succeeded(o) {
+        let _ = ask(root, ["rebase", "--abort"])
+        fail GitError { message: "A mudança geraria conflitos e foi desfeita; o histórico continua como estava.\n${failure(o)}" }
+    }
+}
+
+priv fn cherry_pick(root: str, q: Request) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    require_clean(root)?
+    let id = oid(q.a)?
+    let target = branch_name(root, q.name)?
+    let origin = ask(root, ["symbolic-ref", "-q", "--short", "HEAD"])
+    if origin == "" { fail GitError { message: "Mude para uma branch antes de copiar commits." } }
+    let _ = git(root, ["switch", target.clone()])?
+    let o = exec(command(root, ["cherry-pick", id], ""))?
+    if !succeeded(o) {
+        let empty = accepts(root, ["diff", "--quiet", "HEAD"])
+        let _ = ask(root, ["cherry-pick", "--abort"])
+        let _ = ask(root, ["switch", origin])
+        if empty { fail GitError { message: "$target já tem essas alterações; nada foi alterado." } }
+        fail GitError { message: "O commit conflita com $target; nada foi alterado.\n${failure(o)}" }
+    }
+}
+
+priv fn stash_ref(root: str, id: str) -> str needs { std.sys.Process } fails { GitError } {
+    let i: u64 = 0
+    for line in git(root, ["stash", "list", "--format=%H"])?.trim().split("\n") {
+        if line == id { return "stash@{$i}" }
+        i += 1
+    }
+    fail GitError { message: "Esse stash não existe mais." }
+}
+
+priv fn push(root: str, force: bool) needs { std.sys.Process } fails { GitError } {
+    let branch = ask(root, ["symbolic-ref", "-q", "--short", "HEAD"])
+    if branch == "" { fail GitError { message: "Mude para uma branch antes de enviar." } }
+    if !accepts(root, ["rev-parse", "--verify", "-q", "@{upstream}"]) {
+        let _ = git(root, ["push", "-u", "origin", "refs/heads/$branch:refs/heads/$branch"])?
+    } else if force {
+        let _ = git(root, ["push", "--force-with-lease", "--force-if-includes"])?
+    } else {
+        let _ = git(root, ["push"])?
+    }
+}
+
+/// Executa um pedido.
+pub fn handle(q: Request) -> Reply needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    if !q.dir.starts_with("/") { fail GitError { message: "Pasta inválida." } }
+    if q.op == "init" { let _ = git(q.dir, ["init", "-b", "main"])?; return Reply {} }
+    if q.op == "clone" {
+        if q.name.trim() == "" || q.name.starts_with("-") { fail GitError { message: "Endereço inválido." } }
+        if !q.a.starts_with("/") { fail GitError { message: "Informe a pasta de destino completa." } }
+        let _ = git(q.dir, ["clone", "--", q.name.trim(), q.a.clone()])?
+        return Reply { root: q.a.clone() }
+    }
+    if !accepts(q.dir, ["rev-parse", "--is-inside-work-tree"]) { return Reply {} }
+    let root: str = git(q.dir, ["rev-parse", "--show-toplevel"])?.clone()
+    if root.ends_with("\n") { root = root[0..root.len() - 1].clone() }
+    if q.op.starts_with("pull-") || q.op == "pulls" || (q.op == "pull" && q.count != 0) { return handle_pull(root, q)? }
+    let text = ""
+    match q.op {
+        "status" => return status(root)?
+        "log" => return log(root, q.count)?
+        "diff" => { if q.paths.is_empty() { fail GitError { message: "Selecione um arquivo." } }; text = diff(root, q.paths[0])? }
+        "commit-files" => {
+            let raw = git(root, ["show", "--first-parent", "-m", "--format=", "--name-status", "--no-renames", "-z", oid(q.a)?])?
+            return Reply { root: root.clone(), files: parse_names(raw) }
+        }
+        "commit-diff" => {
+            if q.paths.is_empty() { fail GitError { message: "Selecione um arquivo." } }
+            text = capped(git(root, ["show", "--first-parent", "-m", "--format=", "--no-ext-diff", "--no-color", "--no-renames", oid(q.a)?, "--", q.paths[0].clone()])?)
+        }
+        "stash-diff" => text = capped(git(root, ["stash", "show", "-p", "-u", "--no-ext-diff", "--no-color", oid(q.a)?])?)
+        "message" => text = git(root, ["log", "-1", "--format=%B"])?
+        "commit" => commit(root, q)?
+        "discard" => discard(root, q.paths)?
+        "stash" => with_paths(root, ["stash", "push", "-u", "-m", if q.name.trim() == "" { "Blood Review" } else { q.name.clone() }], q.paths)?
+        "stash-pop" => { let _ = git(root, ["stash", "pop", stash_ref(root, q.a)?])? }
+        "stash-drop" => { let _ = git(root, ["stash", "drop", stash_ref(root, q.a)?])? }
+        "branch-create" => { let _ = git(root, ["switch", "-c", branch_name(root, q.name)?])? }
+        "branch-switch" => {
+            // Uma branch remota vira local acompanhando o remoto.
+            if q.flag { let _ = git(root, ["switch", "--track", branch_name(root, q.name)?])? }
+            else { let _ = git(root, ["switch", branch_name(root, q.name)?])? }
+        }
+        "branch-rename" => { let _ = git(root, ["branch", "-m", branch_name(root, q.name)?])? }
+        "branch-delete" => { let _ = git(root, ["branch", if q.flag { "-D" } else { "-d" }, "--", branch_name(root, q.name)?])? }
+        "worktree-add" => {
+            if !q.a.starts_with("/") { fail GitError { message: "Informe a pasta completa." } }
+            let name = branch_name(root, q.name)?
+            if q.flag { let _ = git(root, ["worktree", "add", "-b", name, "--", q.a.clone()])? }
+            else { let _ = git(root, ["worktree", "add", "--", q.a.clone(), name])? }
+        }
+        "worktree-remove" => {
+            // Sem `--force`: o Git recusa se houver alterações não salvas.
+            if !q.a.starts_with("/") { fail GitError { message: "Pasta inválida." } }
+            let _ = git(root, ["worktree", "remove", "--", q.a.clone()])?
+        }
+        "merge" => { let _ = git(root, ["merge", "--no-edit", branch_name(root, q.name)?])? }
+        "fetch" => { let _ = git(root, ["fetch", "--prune", "--all"])? }
+        "pull" => { let _ = git(root, ["pull", "--no-rebase", "--no-edit"])? }
+        "push" => push(root, q.flag)?
+        "undo" => {
+            // Só desfaz o commit que a tela mostrou como último.
+            if ask(root, ["rev-parse", "HEAD"]) != oid(q.a)? { fail GitError { message: "O último commit mudou. Atualize e tente de novo." } }
+            if operation(root) != "" { fail GitError { message: "Conclua ou aborte a operação em andamento primeiro." } }
+            if accepts(root, ["rev-parse", "--verify", "-q", "HEAD^"]) { let _ = git(root, ["reset", "--soft", "HEAD^"])? }
+            else { let _ = git(root, ["update-ref", "-d", "HEAD"])? }
+        }
+        "revert" => { require_clean(root)?; let _ = git(root, ["revert", "--no-edit", oid(q.a)?])? }
+        "cherry-pick" => cherry_pick(root, q)?
+        "reorder" => rewrite(root, q, false)?
+        "squash" => rewrite(root, q, true)?
+        "abort" => { let op = operation(root); if op == "" { fail GitError { message: "Nada a abortar." } }; let _ = git(root, [op, "--abort"])? }
+        "continue" => {
+            let op = operation(root)
+            if op == "" { fail GitError { message: "Nada a continuar." } }
+            settle(root)?
+            let _ = git(root, [op, "--continue"])?
+        }
+        _ => fail GitError { message: "Operação desconhecida: ${q.op}" }
+    }
+    Reply { root: root.clone(), text: text.clone() }
+}
+

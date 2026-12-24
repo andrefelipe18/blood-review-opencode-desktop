@@ -1,0 +1,20 @@
+{
+  "name": "blood-review",
+  "version": "0.1.0",
+  "description": "Git no estilo do GitHub Desktop dentro do OpenCode Desktop, com motor em Blood",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": ["src", "gui", "bin"],
+  "scripts": {
+    "engine": "cd engine && blood check && blood build -o ../bin/blood-review",
+    "install-gui": "bash scripts/install.sh --gui",
+    "types": "tsc -p gui && tsc -p ."
+  },
+  "dependencies": { "@opencode/plugin": "2.6.7" },
+  "devDependencies": { "typescript": "^5.9.0", "@types/node": "^24.0.0" }
+}

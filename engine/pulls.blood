@@ -1,0 +1,380 @@
+/// Pull requests: GitHub pelo `gh` e GitLab pelo `glab`, com o login que o usuário já fez neles.
+namespace blood_review
+
+priv const LIST: str = "query($$owner:String!,$$repo:String!,$$states:[PullRequestState!]){repository(owner:$$owner,name:$$repo){pullRequests(first:60,states:$$states,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title state isDraft url headRefName baseRefName updatedAt author{login} comments{totalCount} reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}"
+priv const DETAIL: str = "query($$owner:String!,$$repo:String!,$$number:Int!){viewer{login} repository(owner:$$owner,name:$$repo){pullRequest(number:$$number){number title body state isDraft url headRefName baseRefName headRefOid updatedAt createdAt author{login} mergeable comments(last:100){totalCount nodes{author{login} body createdAt}} reviewDecision reviews(last:60){nodes{author{login} body state createdAt}} reviewThreads(last:100){nodes{id isResolved isOutdated path line originalLine comments(first:60){nodes{author{login} body createdAt}}}} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:60){nodes{__typename ... on CheckRun{name conclusion status detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}}}}"
+
+/// Desce por `a.b.c`; ausente, nulo ou de outro tipo vira `.None`.
+priv fn dig(c: std.json.Cursor, path: str) -> Option<std.json.Cursor> {
+    let dot = path.find(".") ?? path.len()
+    let next: Option<std.json.Cursor> = c.opt_field(path[0..dot]) ?? .None
+    match next {
+        .None => .None
+        .Some(v) => if dot == path.len() { .Some(v) } else { dig(v, path[dot + 1..path.len()]) }
+    }
+}
+
+priv fn text_at(doc: str, path: str) -> str {
+    match dig(std.json.Cursor.new(doc), path) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+priv fn num_at(doc: str, path: str) -> u64 {
+    match dig(std.json.Cursor.new(doc), path) { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+}
+
+priv fn bool_at(doc: str, path: str) -> bool {
+    match dig(std.json.Cursor.new(doc), path) { .Some(v) => v.as_bool() ?? false, .None => false }
+}
+
+priv fn json_of(c: std.json.Cursor) -> str {
+    let done: Option<str> = try { c.raw()?.to_str()?.clone() }
+    done ?? ""
+}
+
+/// O JSON do valor em `path`, ou vazio.
+priv fn raw_at(doc: str, path: str) -> str {
+    match dig(std.json.Cursor.new(doc), path) { .Some(v) => json_of(v), .None => "" }
+}
+
+/// Cada item, em JSON, da lista em `path` (vazio: o próprio documento).
+priv fn list_at(doc: str, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let whole = if path == "" { doc.clone() } else { raw_at(doc, path) }
+    let it: std.json.Cursor = std.json.Cursor.new(whole)
+    loop {
+        let item: Option<str> = match it.next_elem() ?? .None { .Some(x) => .Some(json_of(x)), .None => .None }
+        match item { .Some(s) => out.push(s), .None => break }
+    }
+    out
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+/// success, failure, pending ou vazio, para os dois serviços.
+priv fn outcome(raw: str) -> str {
+    match lower(raw) {
+        "success" | "neutral" | "skipped" => "success"
+        "failure" | "failed" | "error" | "cancelled" | "canceled" | "timed_out" | "action_required" | "startup_failure" => "failure"
+        "" => ""
+        _ => "pending"
+    }
+}
+
+pub fn provider_of(remote: str) -> str {
+    if remote.contains("github") { "github" } else if remote.contains("gitlab") { "gitlab" } else { "" }
+}
+
+priv fn provider(root: str) -> str needs { std.sys.Process } fails { GitError } {
+    let p = provider_of(ask(root, ["remote", "get-url", "origin"]))
+    if p == "" { fail GitError { message: "O remoto origin não é do GitHub nem do GitLab." } }
+    p.clone()
+}
+
+/// Roda `gh` ou `glab` dentro do repositório.
+priv fn hosted(root: str, tool: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } {
+    let cmd = std.sys.command("env")
+    for a in ["LC_ALL=C.UTF-8", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_PROMPT=1", "GLAB_CHECK_UPDATE=false", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, tool)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, root)
+    std.sys.timeout(mut cmd, NETWORK_NS)
+    let o = exec(cmd)?
+    if succeeded(o) { return o.stdout.clone() }
+    let why = failure(o)
+    let low = lower(why)
+    if (o.status == std.sys.Exit.Code { code: 127 }) { fail GitError { message: "INSTALL $tool" } }
+    if low.contains("auth login") || low.contains("401") || low.contains("not logged") || low.contains("unauthenticated") || low.contains("no token") {
+        fail GitError { message: "LOGIN $tool" }
+    }
+    // A API explica o motivo no corpo; o programa só repete o código HTTP.
+    let reason = text_at(o.stdout, "message")
+    fail GitError { message: if reason == "" { why } else { "$reason\n$why" } }
+}
+
+priv fn gh(root: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } { hosted(root, "gh", args)?.clone() }
+priv fn glab(root: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } { hosted(root, "glab", args)?.clone() }
+priv fn mr(number: u64, rest: str) -> str { "projects/:fullpath/merge_requests/$number$rest" }
+
+priv fn hub_pull(n: str) -> Pull {
+    Pull {
+        number: num_at(n, "number"), title: text_at(n, "title"), state: lower(text_at(n, "state")), draft: bool_at(n, "isDraft")
+        url: text_at(n, "url"), head: text_at(n, "headRefName"), base: text_at(n, "baseRefName"), author: text_at(n, "author.login")
+        updated: text_at(n, "updatedAt"), comments: num_at(n, "comments.totalCount"), review: lower(text_at(n, "reviewDecision"))
+        body: text_at(n, "body"), created: text_at(n, "createdAt"), sha: text_at(n, "headRefOid"), merge: lower(text_at(n, "mergeable"))
+    }
+}
+
+priv fn lab_pull(n: str) -> Pull {
+    let state = text_at(n, "state")
+    let status = text_at(n, "detailed_merge_status")
+    Pull {
+        number: num_at(n, "iid"), title: text_at(n, "title"), state: if state == "opened" { "open" } else { state }, draft: bool_at(n, "draft")
+        url: text_at(n, "web_url"), head: text_at(n, "source_branch"), base: text_at(n, "target_branch"), author: text_at(n, "author.username")
+        updated: text_at(n, "updated_at"), comments: num_at(n, "user_notes_count"), body: text_at(n, "description"), created: text_at(n, "created_at")
+        sha: text_at(n, "sha"), merge: if status == "mergeable" { "mergeable" } else if status == "conflict" || bool_at(n, "has_conflicts") { "conflicting" } else { status }
+        checks: outcome(text_at(n, "head_pipeline.status"))
+    }
+}
+
+priv fn hub_note(n: str) -> Note { Note { author: text_at(n, "author.login"), body: text_at(n, "body"), date: text_at(n, "createdAt") } }
+priv fn lab_note(n: str) -> Note { Note { author: text_at(n, "author.username"), body: text_at(n, "body"), date: text_at(n, "created_at") } }
+
+priv fn pulls(root: str, which: str) -> Reply needs { std.sys.Process } fails { GitError } {
+    let r = Reply { root: root.clone(), provider: provider(root)? }
+    if r.provider == "github" {
+        let states: Vec<str> = if which == "closed" { ["CLOSED", "MERGED"] } else { ["OPEN"] }
+        let args: Vec<str> = ["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-f", "query=$LIST"]
+        for s in states {
+            args.push("-f")
+            args.push("states[]=$s")
+        }
+        let raw = gh(root, args)?
+        for n in list_at(raw, "data.repository.pullRequests.nodes") {
+            let p = hub_pull(n)
+            for k in list_at(n, "commits.nodes") { p.checks = outcome(text_at(k, "commit.statusCheckRollup.state")) }
+            r.pulls.push(move p)
+        }
+    } else {
+        let states: Vec<str> = if which == "closed" { ["closed", "merged"] } else { ["opened"] }
+        for s in states {
+            let raw = glab(root, ["api", "projects/:fullpath/merge_requests?state=$s&per_page=60&order_by=updated_at"])?
+            for n in list_at(raw, "") { r.pulls.push(lab_pull(n)) }
+        }
+    }
+    r
+}
+
+priv fn pull(root: str, number: u64) -> Reply needs { std.sys.Process } fails { GitError } {
+    let r = Reply { root: root.clone(), provider: provider(root)? }
+    if r.provider == "github" {
+        let raw = gh(root, ["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-F", "number=$number", "-f", "query=$DETAIL"])?
+        let doc = raw.clone()
+        let me = text_at(doc, "data.viewer.login")
+        let n = raw_at(doc, "data.repository.pullRequest")
+        if n == "" { fail GitError { message: "Pull request não encontrado." } }
+        let p = hub_pull(n)
+        p.mine = me != "" && me == p.author
+        for c in list_at(n, "comments.nodes") { r.threads.push(Thread { notes: [hub_note(c)] }) }
+        for v in list_at(n, "reviews.nodes") {
+            let state = lower(text_at(v, "state"))
+            if text_at(v, "author.login") == me && me != "" { p.approved = state == "approved" }
+            if state == "commented" && text_at(v, "body") == "" { continue }
+            r.threads.push(Thread { verdict: state, notes: [hub_note(v)] })
+        }
+        for t in list_at(n, "reviewThreads.nodes") {
+            let line = num_at(t, "line")
+            let th = Thread {
+                id: text_at(t, "id"), path: text_at(t, "path"), line: if line == 0 { num_at(t, "originalLine") } else { line }
+                resolved: bool_at(t, "isResolved"), outdated: bool_at(t, "isOutdated"), resolvable: true
+            }
+            for c in list_at(t, "comments.nodes") { th.notes.push(hub_note(c)) }
+            r.threads.push(move th)
+        }
+        for k in list_at(n, "commits.nodes") {
+            p.checks = outcome(text_at(k, "commit.statusCheckRollup.state"))
+            for c in list_at(k, "commit.statusCheckRollup.contexts.nodes") {
+                let run = text_at(c, "__typename") == "CheckRun"
+                let ended = text_at(c, "conclusion")
+                r.checks.push(Check {
+                    name: text_at(c, if run { "name" } else { "context" }), url: text_at(c, if run { "detailsUrl" } else { "targetUrl" })
+                    state: outcome(if !run { text_at(c, "state") } else if ended == "" { "pending" } else { ended })
+                })
+            }
+        }
+        r.pulls.push(move p)
+        return move r
+    }
+    let raw = glab(root, ["api", mr(number, "")])?
+    let doc = raw.clone()
+    let p = lab_pull(doc)
+    let approvals = glab(root, ["api", mr(number, "/approvals")]) ?? "{}"
+    let ac = approvals.clone()
+    p.approved = bool_at(ac, "user_has_approved")
+    if !list_at(ac, "approved_by").is_empty() { p.review = "approved" }
+    for a in list_at(ac, "approved_by") {
+        r.threads.push(Thread { verdict: "approved", notes: [Note { author: text_at(a, "user.username"), date: text_at(a, "approved_at") }] })
+    }
+    p.mine = text_at(glab(root, ["api", "user"]) ?? "{}", "username") == p.author
+    let talks = glab(root, ["api", mr(number, "/discussions?per_page=100")])?
+    for t in list_at(talks, "") {
+        let th = Thread { id: text_at(t, "id") }
+        for c in list_at(t, "notes") {
+            if bool_at(c, "system") { continue }
+            if th.notes.is_empty() {
+                let line = num_at(c, "position.new_line")
+                th.path = text_at(c, "position.new_path")
+                th.line = if line == 0 { num_at(c, "position.old_line") } else { line }
+                th.resolvable = bool_at(c, "resolvable")
+                th.resolved = bool_at(c, "resolved")
+            }
+            th.notes.push(lab_note(c))
+        }
+        if !th.notes.is_empty() { r.threads.push(move th) }
+    }
+    let pipeline = num_at(doc, "head_pipeline.id")
+    if pipeline != 0 {
+        let jobs = glab(root, ["api", "projects/:fullpath/pipelines/$pipeline/jobs?per_page=60"]) ?? "[]"
+        for j in list_at(jobs, "") {
+            r.checks.push(Check { name: text_at(j, "name"), state: outcome(text_at(j, "status")), url: text_at(j, "web_url") })
+        }
+    }
+    r.pulls.push(move p)
+    r
+}
+
+priv fn pull_patch(root: str, number: u64) -> str needs { std.sys.Process } fails { GitError } {
+    if provider(root)? == "github" {
+        return gh(root, ["api", "repos/{owner}/{repo}/pulls/$number", "-H", "Accept: application/vnd.github.v3.diff"])?.clone()
+    }
+    glab(root, ["api", mr(number, "/raw_diffs")])?.clone()
+}
+
+/// Acha a linha nova `line` de `path` em um diff. Devolve a linha antiga, 0 se foi adicionada; falha se não está no diff.
+pub fn old_line(patch: str, path: str, line: u64) -> u64 fails { GitError } {
+    let here = false
+    let old: u64 = 0
+    let new: u64 = 0
+    let inside = false
+    for l in patch.split("\n") {
+        if l.starts_with("diff --git ") { here = false; inside = false; continue }
+        if !inside && l.starts_with("+++ ") { here = l.trim() == "+++ b/$path"; continue }
+        if !here { continue }
+        if l.starts_with("@@ ") {
+            let f = l.split(" ")
+            if f.len() < 3 { continue }
+            let a = f[1].replace("-", "").split(",")
+            let b = f[2].replace("+", "").split(",")
+            old = std.num.parse_u64(a[0]) ?? 0
+            new = std.num.parse_u64(b[0]) ?? 0
+            inside = true
+            continue
+        }
+        if !inside { continue }
+        if l.starts_with("+") {
+            if new == line { return 0 }
+            new += 1
+        } else if l.starts_with("-") {
+            old += 1
+        } else if l.starts_with(" ") {
+            if new == line { return old }
+            old += 1
+            new += 1
+        }
+    }
+    fail GitError { message: "A linha $line de $path não aparece nas alterações deste pull request." }
+}
+
+priv fn comment_line(root: str, q: Request) needs { std.sys.Process } fails { GitError } {
+    if q.paths.is_empty() { fail GitError { message: "Escolha um arquivo." } }
+    let path = q.paths[0].clone()
+    let line = std.num.parse_u64(q.b) ?? 0
+    let before = old_line(pull_patch(root, q.count)?, path, line)?
+    if provider(root)? == "github" {
+        let raw = gh(root, ["api", "repos/{owner}/{repo}/pulls/${q.count}"])?
+        let sha = text_at(raw, "head.sha")
+        let _ = gh(root, ["api", "-X", "POST", "repos/{owner}/{repo}/pulls/${q.count}/comments", "-f", "body=${q.body}", "-f", "commit_id=$sha", "-f", "path=$path", "-F", "line=$line", "-f", "side=RIGHT"])?
+        return
+    }
+    let raw = glab(root, ["api", mr(q.count, "")])?
+    let doc = raw.clone()
+    let query = "position[position_type]=text&position[base_sha]=${text_at(doc, "diff_refs.base_sha")}&position[head_sha]=${text_at(doc, "diff_refs.head_sha")}&position[start_sha]=${text_at(doc, "diff_refs.start_sha")}&position[new_path]=${escape(path)}&position[old_path]=${escape(path)}&position[new_line]=$line"
+    let full = if before == 0 { query } else { "$query&position[old_line]=$before" }
+    let _ = glab(root, ["api", "-X", "POST", mr(q.count, "/discussions?$full"), "-f", "body=${q.body}"])?
+}
+
+priv fn escape(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if plain { out.push(s[i..i + 1]) } else {
+            let hi = (c >> 4).to_u64()
+            let lo = (c & 15).to_u64()
+            out.push("%${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+    }
+    out
+}
+
+priv fn create(root: str, q: Request) -> Reply needs { std.sys.Process } fails { GitError } {
+    if q.name.trim() == "" { fail GitError { message: "Escreva um título." } }
+    let head = ask(root, ["symbolic-ref", "-q", "--short", "HEAD"])
+    if head == "" { fail GitError { message: "Mude para uma branch antes." } }
+    if head == q.a { fail GitError { message: "Escolha uma branch de destino diferente de $head." } }
+    let host = provider(root)?
+    // O serviço só enxerga o que já foi enviado.
+    push(root, false)?
+    if host == "github" {
+        let raw = gh(root, ["api", "-X", "POST", "repos/{owner}/{repo}/pulls", "-f", "title=${q.name}", "-f", "body=${q.body}", "-f", "head=$head", "-f", "base=${q.a}", "-F", "draft=${q.flag}"])?
+        return Reply { root: root.clone(), pulls: [Pull { number: num_at(raw, "number") }] }
+    }
+    let title = if q.flag { "Draft: ${q.name}" } else { q.name.clone() }
+    let raw = glab(root, ["api", "-X", "POST", "projects/:fullpath/merge_requests", "-f", "title=$title", "-f", "description=${q.body}", "-f", "source_branch=$head", "-f", "target_branch=${q.a}"])?
+    Reply { root: root.clone(), pulls: [Pull { number: num_at(raw, "iid") }] }
+}
+
+/// Alterações em um pull request existente.
+priv fn act(root: str, q: Request) needs { std.sys.Process } fails { GitError } {
+    let n = q.count
+    let hub = provider(root)? == "github"
+    let base = "repos/{owner}/{repo}"
+    let needs_text = q.op == "pull-comment" || q.op == "pull-reply" || q.op == "pull-line"
+    if needs_text && q.body.trim() == "" { fail GitError { message: "Escreva o comentário." } }
+    match q.op {
+        "pull-line" => comment_line(root, q)?
+        "pull-comment" => {
+            if hub { let _ = gh(root, ["api", "-X", "POST", "$base/issues/$n/comments", "-f", "body=${q.body}"])? }
+            else { let _ = glab(root, ["api", "-X", "POST", mr(n, "/notes"), "-f", "body=${q.body}"])? }
+        }
+        "pull-reply" => {
+            if hub { let _ = gh(root, ["api", "graphql", "-f", "id=${q.a}", "-f", "body=${q.body}", "-f", "query=mutation($$id:ID!,$$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$id,body:$$body}){comment{id}}}"])? }
+            else { let _ = glab(root, ["api", "-X", "POST", mr(n, "/discussions/${escape(q.a)}/notes"), "-f", "body=${q.body}"])? }
+        }
+        "pull-resolve" => {
+            let verb = if q.flag { "resolveReviewThread" } else { "unresolveReviewThread" }
+            if hub { let _ = gh(root, ["api", "graphql", "-f", "id=${q.a}", "-f", "query=mutation($$id:ID!){$verb(input:{threadId:$$id}){thread{id}}}"])? }
+            else { let _ = glab(root, ["api", "-X", "PUT", mr(n, "/discussions/${escape(q.a)}?resolved=${q.flag}")])? }
+        }
+        "pull-approve" => {
+            if hub { let _ = gh(root, ["api", "-X", "POST", "$base/pulls/$n/reviews", "-f", "event=APPROVE", "-f", "body=${q.body}"])? }
+            else { let _ = glab(root, ["api", "-X", "POST", mr(n, if q.flag { "/unapprove" } else { "/approve" })])? }
+        }
+        "pull-changes" => {
+            if !hub { fail GitError { message: "O GitLab não tem essa ação; deixe um comentário." } }
+            if q.body.trim() == "" { fail GitError { message: "Explique o que precisa mudar." } }
+            let _ = gh(root, ["api", "-X", "POST", "$base/pulls/$n/reviews", "-f", "event=REQUEST_CHANGES", "-f", "body=${q.body}"])?
+        }
+        "pull-merge" => {
+            // O commit revisado na tela precisa ser o que está no servidor.
+            let sha = oid(q.a)?
+            if hub { let _ = gh(root, ["api", "-X", "PUT", "$base/pulls/$n/merge", "-f", "merge_method=${q.name}", "-f", "sha=$sha"])? }
+            else { let _ = glab(root, ["api", "-X", "PUT", mr(n, "/merge?squash=${q.name == "squash"}&sha=$sha")])? }
+        }
+        "pull-state" => {
+            if q.name == "ready" {
+                if hub { let _ = gh(root, ["pr", "ready", "$n"])? } else { let _ = glab(root, ["mr", "update", "$n", "--ready", "--yes"])? }
+            } else if hub { let _ = gh(root, ["api", "-X", "PATCH", "$base/pulls/$n", "-f", "state=${if q.name == "close" { "closed" } else { "open" }}"])? }
+            else { let _ = glab(root, ["api", "-X", "PUT", mr(n, "?state_event=${if q.name == "close" { "close" } else { "reopen" }}")])? }
+        }
+        "pull-edit" => {
+            if q.name.trim() == "" { fail GitError { message: "Escreva um título." } }
+            if hub { let _ = gh(root, ["api", "-X", "PATCH", "$base/pulls/$n", "-f", "title=${q.name}", "-f", "body=${q.body}"])? }
+            else { let _ = glab(root, ["api", "-X", "PUT", mr(n, ""), "-f", "title=${q.name}", "-f", "description=${q.body}"])? }
+        }
+        "pull-checkout" => {
+            if hub { let _ = gh(root, ["pr", "checkout", "$n"])? } else { let _ = glab(root, ["mr", "checkout", "$n"])? }
+        }
+        _ => fail GitError { message: "Operação desconhecida: ${q.op}" }
+    }
+}
+
+pub fn handle_pull(root: str, q: Request) -> Reply needs { std.sys.Process } fails { GitError } {
+    match q.op {
+        "pulls" => pulls(root, q.name)?
+        "pull" => pull(root, q.count)?
+        "pull-diff" => Reply { root: root.clone(), text: capped(pull_patch(root, q.count)?) }
+        "pull-create" => create(root, q)?
+        _ => { act(root, q)?; Reply { root: root.clone() } }
+    }
+}

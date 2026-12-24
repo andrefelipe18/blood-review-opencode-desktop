@@ -1,0 +1,14 @@
+namespace blood_review
+
+/// Lê um pedido JSON da entrada padrão e escreve a resposta JSON.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let done: Option<()> = try {
+            let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+            let q = std.json.decode<Request>(raw)?
+            let r = handle(q) catch { GitError { message } => Reply { ok: false, error: message } }
+            std.sys.Stdio.write_out(std.json.encode(r))?
+        }
+        if done is .Some(_) { 0 } else { std.sys.Stdio.eprintln("pedido inválido"); 2 }
+    }
+}
